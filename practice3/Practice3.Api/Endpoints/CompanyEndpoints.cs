@@ -1,27 +1,55 @@
 using Microsoft.AspNetCore.Http.HttpResults;
+using Microsoft.EntityFrameworkCore;
 using Practice3.Api.Contracts;
+using Practice3.Api.Data;
 
 namespace Practice3.Api.Endpoints;
 
 public static class CompanyEndpoints
 {
-    private static readonly List<CompanyDto> Companies =
-    [
-        new("923609016", "Equinor ASA", "ASA"),
-        new("974760673", "Brønnøysundregistrene", "ORGL"),
-    ];
-
     public static void Map(WebApplication app)
     {
         var group = app.MapGroup("/api/companies");
 
-        group.MapGet("/", () => Companies);
+        group.MapGet("/", Search);
         group.MapGet("/{orgnr}", GetByOrgnr);
     }
 
-    private static Results<Ok<CompanyDto>, NotFound> GetByOrgnr(string orgnr)
+    private static async Task<Ok<PageResult<CompanyDto>>> Search(
+        [AsParameters] CompanySearchQuery query, AppDbContext db, CancellationToken ct)
     {
-        var company = Companies.FirstOrDefault(c => c.Orgnr == orgnr);
+        IQueryable<Company> companies = db.Companies.AsNoTracking();
+
+        if (!string.IsNullOrWhiteSpace(query.Name))
+        {
+            companies = companies.Where(c => EF.Functions.ILike(c.Name, $"%{query.Name}%"));
+        }
+        if (!string.IsNullOrWhiteSpace(query.OrgForm))
+        {
+            var orgForm = query.OrgForm.Trim().ToUpperInvariant();
+            companies = companies.Where(c => c.OrgForm == orgForm);
+        }
+
+        var total = await companies.CountAsync(ct);
+        var items = await companies
+            .OrderBy(c => c.Name)
+            .Skip((query.Page - 1) * query.PageSize)
+            .Take(query.PageSize)
+            .Select(c => new CompanyDto(c.Orgnr, c.Name, c.OrgForm, c.RegistrationDate))
+            .ToListAsync(ct);
+
+        return TypedResults.Ok(new PageResult<CompanyDto>(items, query.Page, query.PageSize, total));
+    }
+
+    private static async Task<Results<Ok<CompanyDto>, NotFound>> GetByOrgnr(
+        string orgnr, AppDbContext db, CancellationToken ct)
+    {
+        var company = await db.Companies
+            .AsNoTracking()
+            .Where(c => c.Orgnr == orgnr)
+            .Select(c => new CompanyDto(c.Orgnr, c.Name, c.OrgForm, c.RegistrationDate))
+            .FirstOrDefaultAsync(ct);
+
         return company is null ? TypedResults.NotFound() : TypedResults.Ok(company);
     }
 }

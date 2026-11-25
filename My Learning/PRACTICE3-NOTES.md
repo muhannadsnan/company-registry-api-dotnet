@@ -10,8 +10,8 @@ earlier rounds are in [PRACTICE2-NOTES.md](PRACTICE2-NOTES.md).
 | Step | What | Status |
 |---|---|---|
 | 1 | Empty minimal API, a solution, a route group with hard-coded data, typed results, ProblemDetails 404s | ✅ |
-| 2 | `Company` entity, `AppDbContext`, first migration (db `practice3`) | ⏳ |
-| 3 | GET by orgnr and search with paging, from the database | ⏳ |
+| 2 | `Company` entity, `IEntityTypeConfiguration`, `AppDbContext`, first migration (db `practice3`) | ✅ |
+| 3 | GET by orgnr and search with paging from the database: parameter binding, `[AsParameters]`, `AddValidation` | ✅ |
 | 4 | MOD11 validation with xUnit tests | ⏳ |
 | 5 | Typed Brreg client with resilience | ⏳ |
 | 6 | Importer, `import_runs`, `IImportQueue` + in-memory queue, background worker | ⏳ |
@@ -130,3 +130,197 @@ compile. A record is PHP 8's constructor promotion; named arguments exist in bot
 | Mistake | Lesson |
 |---|---|
 | `return app` without `;` | The build error points at the line after; read the line above too. |
+
+## Step 2: entity, configuration class, DbContext, migration
+
+**Spotlight: code-first migrations.** The C# classes are the source of truth for the schema.
+`dotnet ef migrations add` compares the model with the last **snapshot** (`AppDbContextModelSnapshot.cs`)
+and writes a migration with `Up` (apply) and `Down` (undo). `database update` runs the migrations that
+haven't run and records each in `__EFMigrationsHistory`; that table is how every environment (laptop, CI,
+production) knows what it already has. New this round: each entity's schema in its own
+`IEntityTypeConfiguration<T>` class, picked up by `ApplyConfigurationsFromAssembly`.
+
+**Packages** (in `Practice3.Api/`; the same versions as practice2, to match the repo's `dotnet-ef` 10.0.13):
+```bash
+dotnet add package Microsoft.EntityFrameworkCore --version 10.0.13
+dotnet add package Microsoft.EntityFrameworkCore.Relational --version 10.0.13
+dotnet add package Microsoft.EntityFrameworkCore.Design --version 10.0.13   # needed by dotnet ef
+dotnet add package Npgsql.EntityFrameworkCore.PostgreSQL --version 10.0.3   # the PostgreSQL provider
+dotnet add package EFCore.NamingConventions --version 10.0.1                # snake_case names
+```
+
+**`Data/Company.cs`:** one class = one table, one property = one column.
+```csharp
+public class Company
+{
+    public required string Orgnr { get; set; }
+    public required string Name { get; set; }
+    public required string OrgForm { get; set; }
+    public DateOnly? RegistrationDate { get; set; }
+}
+```
+
+**`Data/Configurations/CompanyConfiguration.cs`:** the schema for one entity.
+```csharp
+public class CompanyConfiguration : IEntityTypeConfiguration<Company>
+{
+    public void Configure(EntityTypeBuilder<Company> company)
+    {
+        company.HasKey(c => c.Orgnr);
+        company.Property(c => c.Orgnr).HasMaxLength(9).IsFixedLength(); // char(9)
+        company.Property(c => c.Name).HasMaxLength(500);
+        company.Property(c => c.OrgForm).HasMaxLength(10);
+    }
+}
+```
+
+**`Data/AppDbContext.cs`:**
+```csharp
+public class AppDbContext(DbContextOptions<AppDbContext> options) : DbContext(options)
+{
+    public DbSet<Company> Companies => Set<Company>();
+
+    protected override void OnModelCreating(ModelBuilder modelBuilder)
+    {
+        // finds every IEntityTypeConfiguration<T> in this project and applies it
+        modelBuilder.ApplyConfigurationsFromAssembly(typeof(AppDbContext).Assembly);
+    }
+}
+```
+
+**`Program.cs`** (scoped: one DbContext per request, concept 1):
+```csharp
+builder.Services.AddDbContext<AppDbContext>(options =>
+    options.UseNpgsql(builder.Configuration.GetConnectionString("Practice3"))
+        .UseSnakeCaseNamingConvention());
+```
+**`appsettings.Development.json`:** `"ConnectionStrings": { "Practice3": "Host=localhost;Port=5433;Database=practice3;…" }`,
+plus `"Microsoft.EntityFrameworkCore.Database.Command": "Information"` under `LogLevel` to see the SQL.
+
+```bash
+dotnet ef migrations add InitialCreate -o Data/Migrations
+dotnet ef database update
+```
+
+### Why it's built this way
+- **A configuration class per entity:** in practice2 all the schema sat in `OnModelCreating`; with five
+  tables that method gets long. `ApplyConfigurationsFromAssembly` scans the whole project for
+  `IEntityTypeConfiguration<T>`, so the namespace doesn't matter to it (the typo `Confgurations` still worked).
+- **The red `fail` on the first `database update`** is expected: EF connects, the database doesn't exist,
+  so it runs `CREATE DATABASE practice3`, then the migration. psql said "database does not exist" before
+  that for the same reason.
+- **The lock lines:** EF takes an exclusive lock on `__EFMigrationsHistory`, so two instances starting at
+  the same time can't run the same migration twice.
+
+### Checked
+- `\d companies`: `orgnr character(9)` primary key `pk_companies`, `name varchar(500)`, `org_form
+  varchar(10)`, `registration_date date` nullable. Build: 0 warnings.
+
+### Mistakes
+| Mistake | Lesson |
+|---|---|
+| `namespace Practice3.Api.Data.Confgurations` | Compiles, and the scan still finds it; but a typo in a namespace spreads to every `using`. Keep namespace = folder path. |
+
+## Step 3: read and search from the database
+
+**Spotlight: parameter binding in minimal APIs.** A handler's parameters are filled by where they come
+from: `orgnr` matches `{orgnr}` in the route; `AppDbContext db` is a registered service, so it comes from
+**DI** (the minimal API version of a controller's constructor); `CancellationToken ct` is the request's
+cancellation; `[AsParameters] CompanySearchQuery query` unpacks one object from the query string.
+`builder.Services.AddValidation()` (new in .NET 10) makes minimal APIs check `[Range]` and friends and
+answer 400, like `[ApiController]` does for controllers.
+
+**Real data** (7,256 companies from practice2, run from the repo root):
+```bash
+docker compose exec -T db psql -U companies -d practice2 -c "\copy (SELECT orgnr, name, org_form, registration_date FROM companies) TO STDOUT" \
+  | docker compose exec -T db psql -U companies -d practice3 -c "\copy companies FROM STDIN"
+```
+
+**Contracts:**
+```csharp
+public record CompanyDto(string Orgnr, string Name, string OrgForm, DateOnly? RegistrationDate);
+
+public record CompanySearchQuery(
+    string? Name,
+    string? OrgForm,
+    [Range(1, 1000)] int Page = 1,
+    [Range(1, 100)] int PageSize = 20);
+
+public record PageResult<T>(IReadOnlyList<T> Items, int Page, int PageSize, int TotalCount);
+```
+
+**`Endpoints/CompanyEndpoints.cs`:**
+```csharp
+group.MapGet("/", Search);
+group.MapGet("/{orgnr}", GetByOrgnr);
+
+private static async Task<Ok<PageResult<CompanyDto>>> Search(
+    [AsParameters] CompanySearchQuery query, AppDbContext db, CancellationToken ct)
+{
+    IQueryable<Company> companies = db.Companies.AsNoTracking();
+
+    if (!string.IsNullOrWhiteSpace(query.Name))
+    {
+        companies = companies.Where(c => EF.Functions.ILike(c.Name, $"%{query.Name}%"));
+    }
+    if (!string.IsNullOrWhiteSpace(query.OrgForm))
+    {
+        var orgForm = query.OrgForm.Trim().ToUpperInvariant();
+        companies = companies.Where(c => c.OrgForm == orgForm);
+    }
+
+    var total = await companies.CountAsync(ct);
+    var items = await companies
+        .OrderBy(c => c.Name)
+        .Skip((query.Page - 1) * query.PageSize)
+        .Take(query.PageSize)
+        .Select(c => new CompanyDto(c.Orgnr, c.Name, c.OrgForm, c.RegistrationDate))
+        .ToListAsync(ct);
+
+    return TypedResults.Ok(new PageResult<CompanyDto>(items, query.Page, query.PageSize, total));
+}
+
+private static async Task<Results<Ok<CompanyDto>, NotFound>> GetByOrgnr(
+    string orgnr, AppDbContext db, CancellationToken ct)
+{
+    var company = await db.Companies
+        .AsNoTracking()
+        .Where(c => c.Orgnr == orgnr)
+        .Select(c => new CompanyDto(c.Orgnr, c.Name, c.OrgForm, c.RegistrationDate))
+        .FirstOrDefaultAsync(ct);
+
+    return company is null ? TypedResults.NotFound() : TypedResults.Ok(company);
+}
+```
+**`Program.cs`:** `builder.Services.AddValidation();` after `AddProblemDetails()`.
+
+### Why it's built this way
+- **`IQueryable` (concept 5):** each `if` adds a `WHERE` to SQL that hasn't run yet; `CountAsync` and
+  `ToListAsync` run it. `OrderBy` before `Skip`, `Select` last. `EF.Functions.ILike` is PostgreSQL's
+  case-insensitive `ILIKE`, sent as a parameter.
+- **`async` wraps the return type:** `Task<Results<Ok<CompanyDto>, NotFound>>`.
+- **An attribute does nothing by itself; something has to read it.** Without `AddValidation()`,
+  `?pagesize=600` returned 600 rows: `[Range]` was only metadata. Controllers get the check from
+  `[ApiController]`. The same idea applies to `[Required]` and `[Authorize]`.
+- **`[AsParameters]` vs practice2's `[FromQuery]`:** a controller **binds an object** (MVC model binding;
+  since .NET 5 it also calls a record's constructor, so this positional record works there too; tested).
+  Minimal APIs can't bind a whole object from the query; `[AsParameters]` **unpacks** it, treating each
+  constructor parameter as its own handler parameter (each could even be `[FromRoute]`, `[FromHeader]`
+  or a service). The constructor defaults make `page` and `pageSize` optional; query names ignore case.
+- **Positional record vs properties:** positional for data that travels (requests, responses: short and
+  immutable); classes with `{ get; set; }` for things that change (EF entities).
+- **Why `orgnr` is a string:** it's an identifier, not a quantity (no math): leading zeros would be lost
+  (postal code `0155`), MOD11 works digit by digit, Brreg sends it as text, and `char(9)` documents
+  "exactly 9". The trade-off: an `int` key is smaller (4 bytes). MySQL's `int(9)` was only a display
+  width, never "9 digits".
+
+### Checked
+- `?name=bil&pageSize=2` → 2 items, `totalCount` 66, with `registrationDate`; `?name=bil&orgForm=as&page=2&pageSize=5`
+  → 5 items; `?pagesize=600` → 400 `"PageSize must be between 1 and 100"`; `/912855414` → 200, `/123` → 404.
+
+### Mistakes
+| Mistake | Lesson |
+|---|---|
+| Forgot `AddValidation()`, so `?pagesize=600` returned 600 rows | Minimal APIs don't validate unless validation is registered. |
+| `using Microsoft.AspNetCore.Mvc.RazorPages;` | An auto-import guessed Razor Pages' own `PageResult` before my file existed. Check what Tab adds. |
+| File `PageRestult.cs` | The file name doesn't affect the build, but searching for it fails. Renamed. |
