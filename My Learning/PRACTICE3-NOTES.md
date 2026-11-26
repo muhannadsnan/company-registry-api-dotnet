@@ -13,7 +13,7 @@ earlier rounds are in [PRACTICE2-NOTES.md](PRACTICE2-NOTES.md).
 | 2 | `Company` entity, `IEntityTypeConfiguration`, `AppDbContext`, first migration (db `practice3`) | ✅ |
 | 3 | GET by orgnr and search with paging from the database: parameter binding, `[AsParameters]`, `AddValidation` | ✅ |
 | 4 | MOD11 validation with xUnit tests; 400 vs 404; the OpenAPI crash fixed with `[property: …]` | ✅ |
-| 5 | Typed Brreg client with resilience | ⏳ |
+| 5 | Typed Brreg client with resilience; an inline lambda test endpoint | ✅ |
 | 6 | Importer, `import_runs`, `IImportQueue` + in-memory queue, background worker | ⏳ |
 | 7 | Roles and **persons**: one person row per name + birth date, search a person's companies | ⏳ |
 | 8 | Users, login, JWT, scope policies, a fallback policy | ⏳ |
@@ -387,3 +387,79 @@ private static async Task<Results<Ok<CompanyDto>, NotFound, ProblemHttpResult>> 
 | Mistake | Lesson |
 |---|---|
 | (from step 3) never opened `/openapi/v1.json`, so a 500 there went unnoticed | Add the OpenAPI document to the check list of any step that changes a contract. |
+
+## Step 5: a typed Brreg client, with resilience
+
+**Spotlight: IHttpClientFactory and typed clients (concept 8).** `new HttpClient()` per call leaves each
+closed socket in `TIME_WAIT` for minutes, so under load the ports run out (**socket exhaustion**); one
+static client forever never notices a DNS change. `AddHttpClient<BrregClient>` pools the connection
+handlers and recycles them every few minutes, and as a **typed client** `BrregClient` receives a
+configured `HttpClient` (base address, User-Agent) through DI. `.AddStandardResilienceHandler()` adds
+retries with growing waits (5xx, 429, timeouts), timeouts and a circuit breaker.
+
+```bash
+dotnet add package Microsoft.Extensions.Http.Resilience --version 10.11.0
+```
+
+**`Brreg/BrregModels.cs`:** records shaped like Brreg's JSON; only the fields we use are read.
+```csharp
+public record BrregPage([property: JsonPropertyName("_embedded")] BrregEmbedded? Embedded,
+    BrregPageInfo Page);
+
+public record BrregEmbedded(IReadOnlyList<BrregEnhet> Enheter);
+
+public record BrregPageInfo(int Size, int TotalElements, int TotalPages, int Number);
+
+public record BrregEnhet(string? Organisasjonsnummer, string? Navn,
+    BrregOrgForm? Organisasjonsform, DateOnly? RegistreringsdatoEnhetsregisteret);
+
+public record BrregOrgForm(string? Kode);
+```
+
+**`Brreg/BrregClient.cs`:**
+```csharp
+public class BrregClient(HttpClient http)
+{
+    public async Task<BrregPage> GetPageAsync(int page, int size, CancellationToken ct)
+    {
+        // Horten (3901) and Tønsberg (3905), AS and ASA.
+        var url = $"enhetsregisteret/api/enheter?page={page}&size={size}&kommunenummer=3901,3905&organisasjonsform=AS,ASA";
+
+        return await http.GetFromJsonAsync<BrregPage>(url, ct)
+            ?? throw new InvalidOperationException($"Brreg returned an empty body for page {page}.");
+    }
+}
+```
+
+**`Program.cs`:**
+```csharp
+builder.Services.AddHttpClient<BrregClient>(http =>
+    {
+        http.BaseAddress = new Uri("https://data.brreg.no/"); // the trailing / matters
+        http.DefaultRequestHeaders.UserAgent.ParseAdd("practice3-api/1.0");
+    })
+    .AddStandardResilienceHandler();
+
+// Temporary: see Brreg's data through our client. Removed in step 6.
+app.MapGet("/api/brreg-test", (BrregClient brreg, CancellationToken ct, int page = 0, int size = 3)
+    => brreg.GetPageAsync(page, size, ct));
+```
+
+### Why it's built this way
+- **`Brreg/`, not `Data/`:** `Data/` is our database, `Contracts/` is our API's shape, `Brreg/` is the
+  outside world's contract. Three folders, three owners.
+- **Names match case-insensitively** (`navn` → `Navn`); only `_embedded` needs `[JsonPropertyName]`, with
+  `property:` (the step 4 rule). Everything is `?`: someone else's data, expect gaps.
+- **The inline lambda** is a minimal API in its purest form: `brreg` from DI, `ct` from the request,
+  `page` and `size` from the query. Parameters with defaults go last.
+- **`GetFromJsonAsync<T>`** = GET + status check + deserialise.
+
+### Checked
+- `/api/brreg-test` → 3 companies, `totalElements` 7194; `?page=1&size=2` → 2 other companies; OpenAPI 200.
+
+### Mistakes
+| Mistake | Lesson |
+|---|---|
+| Forgot `dotnet add package …Resilience` | An extension method from a package doesn't exist until the package is referenced. |
+| `redcord` | The type was never created, so the error also showed up where `BrregEmbedded` was used. Fix the first error first. |
+| `TotalElement` (Brreg sends `totalElements`) → `0` | The JSON deserializer silently skips names that don't match and leaves the default. When a value looks wrong, compare the property name with the raw JSON. |
