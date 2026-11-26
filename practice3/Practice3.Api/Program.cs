@@ -2,6 +2,7 @@ using Microsoft.EntityFrameworkCore;
 using Practice3.Api.Brreg;
 using Practice3.Api.Data;
 using Practice3.Api.Endpoints;
+using Practice3.Api.Import;
 
 var builder = WebApplication.CreateBuilder(args);
 
@@ -19,6 +20,8 @@ builder.Services.AddHttpClient<BrregClient>(http =>
     })
     .AddStandardResilienceHandler();
 
+builder.Services.AddScoped<CompanyImporter>();
+
 var app = builder.Build();
 
 app.UseStatusCodePages(); // an error response with no body gets a body
@@ -30,7 +33,7 @@ if (app.Environment.IsDevelopment())
 }
 
 CompanyEndpoints.Map(app);
-app.MapGet("/api/brreg-test", (BrregClient brreg, CancellationToken ct, int page = 0, int size = 3)
-    => brreg.GetPageAsync(page, size, ct));
+app.MapPost("/api/import-test", (CompanyImporter importer, CancellationToken ct)
+    => importer.RunAsync(ct));
 
 app.Run();

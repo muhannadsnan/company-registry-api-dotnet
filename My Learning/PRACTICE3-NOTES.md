@@ -14,7 +14,8 @@ earlier rounds are in [PRACTICE2-NOTES.md](PRACTICE2-NOTES.md).
 | 3 | GET by orgnr and search with paging from the database: parameter binding, `[AsParameters]`, `AddValidation` | ✅ |
 | 4 | MOD11 validation with xUnit tests; 400 vs 404; the OpenAPI crash fixed with `[property: …]` | ✅ |
 | 5 | Typed Brreg client with resilience; an inline lambda test endpoint | ✅ |
-| 6 | Importer, `import_runs`, `IImportQueue` + in-memory queue, background worker | ⏳ |
+| 6a | Importer: validate, then upsert page by page with change tracking; a temporary POST to run it | ✅ |
+| 6b | `import_runs`, `IImportQueue` + in-memory queue, background worker, 202/409 endpoints | ⏳ |
 | 7 | Roles and **persons**: one person row per name + birth date, search a person's companies | ⏳ |
 | 8 | Users, login, JWT, scope policies, a fallback policy | ⏳ |
 | 9 | Correlation id middleware and structured logs, carried into the worker | ⏳ |
@@ -463,3 +464,80 @@ app.MapGet("/api/brreg-test", (BrregClient brreg, CancellationToken ct, int page
 | Forgot `dotnet add package …Resilience` | An extension method from a package doesn't exist until the package is referenced. |
 | `redcord` | The type was never created, so the error also showed up where `BrregEmbedded` was used. Fix the first error first. |
 | `TotalElement` (Brreg sends `totalElements`) → `0` | The JSON deserializer silently skips names that don't match and leaves the default. When a value looks wrong, compare the property name with the raw JSON. |
+
+## Step 6a: the importer: validate, then upsert page by page
+
+**Spotlight: EF change tracking (concept 4).** When EF **loads** an entity it keeps a **snapshot** of its
+values. After you set properties, EF compares them with the snapshot: the entity becomes `Modified`
+**only if a value really changed**; setting the same name again leaves it `Unchanged`. `SaveChangesAsync`
+writes only the changed rows, in **one transaction**, and `ChangeTracker.Clear()` then forgets every
+tracked object, so memory stays flat across 15 pages. That's how the importer counts updated vs unchanged
+without comparing anything itself.
+
+**`Import/CompanyImporter.cs`** (the shape; full code in the file):
+```csharp
+public record ImportSummary(int Read, int Inserted, int Updated, int Unchanged, int Rejected);
+
+public class CompanyImporter(AppDbContext db, BrregClient brreg, ILogger<CompanyImporter> logger)
+{
+    private const int PageSize = 500;
+
+    public async Task<ImportSummary> RunAsync(CancellationToken ct)
+    {
+        for (var page = 0; ; page++)
+        {
+            if ((page + 1) * PageSize > 10_000) break;      // Brreg refuses to page past 10,000 rows
+            var result = await brreg.GetPageAsync(page, PageSize, ct);
+
+            // 1. Validate: Orgnr.IsValid, a name, an org form. The rest is rejected and logged.
+            // 2. One query for the rows that already exist:
+            var existing = await db.Companies
+                .Where(c => orgNumbers.Contains(c.Orgnr))   // SQL: WHERE orgnr = ANY(@numbers)
+                .ToDictionaryAsync(c => c.Orgnr, ct);
+            // 3. Upsert: TryGetValue → set properties, then
+            //    db.Entry(company).State == EntityState.Modified ? updated++ : unchanged++;
+            //    otherwise db.Companies.Add(new Company { ... }); inserted++;
+            // (end of foreach)
+
+            // 4. Once per page, after the foreach:
+            await db.SaveChangesAsync(ct);
+            db.ChangeTracker.Clear();
+            if (page + 1 >= result.Page.TotalPages) break;
+        }
+        return new ImportSummary(read, inserted, updated, unchanged, rejected);   // after the for
+    }
+}
+```
+
+**`Program.cs`:**
+```csharp
+builder.Services.AddScoped<CompanyImporter>();   // scoped, because it uses the scoped AppDbContext
+
+// Temporary: run the import inside the request. Step 6b moves it to a background worker.
+app.MapPost("/api/import-test", (CompanyImporter importer, CancellationToken ct)
+    => importer.RunAsync(ct));
+```
+
+### Why it's built this way
+- **Validate before the database:** bad rows are counted and logged, never half-saved.
+- **One SELECT per page**, not one per row: 15 queries instead of 7,194.
+- **Save per page:** one transaction per page; a crash on page 9 keeps pages 1–8.
+- **Idempotent:** a second run changes nothing, so the import is safe to repeat.
+- **POST, not GET:** a GET must never change data (browsers prefetch, crawlers follow, refresh repeats it).
+- **`TryGetValue(key, out var company)`** = "does the key exist, and give me the value" in one call.
+- **`!` (null-forgiving)** tells the compiler "I checked this"; safe here because only validated rows get that far.
+- **Rows that are gone from Brreg are not deleted.** The table has 7,270 rows, Brreg returns 7,194. An
+  upsert only knows what it saw. Deleting needs a decision (moved municipality? dissolved?), e.g. a
+  `last_seen_at` column and a soft delete for rows not seen in a full run.
+
+### Checked
+- Build 0 warnings, `dotnet format --verify-no-changes` clean.
+- `POST /api/import-test` (about 4 s) → `{"read":7194,"inserted":0,"updated":0,"unchanged":7194,"rejected":0}`.
+- A second run → the same: idempotent.
+
+### Mistakes
+| Mistake | Lesson |
+|---|---|
+| Save/Clear/break inside the `foreach`, `return` inside the `for` → CS0161 + "unreachable code" | Check where each block closes. Had it compiled: `SaveChanges` per row, and `Clear()` after the first row detaches the loaded companies, so later changes are `Detached`, counted "unchanged" and **silently lost**. |
+| `MapGet` for an endpoint that writes | Writes are POST (or PUT/PATCH/DELETE). |
+| `ImportSummery`, a stray `using System.Formats.Asn1;` | Rename with F2; a wrong auto-import isn't removed while the file has errors. |
