@@ -12,7 +12,7 @@ earlier rounds are in [PRACTICE2-NOTES.md](PRACTICE2-NOTES.md).
 | 1 | Empty minimal API, a solution, a route group with hard-coded data, typed results, ProblemDetails 404s | ✅ |
 | 2 | `Company` entity, `IEntityTypeConfiguration`, `AppDbContext`, first migration (db `practice3`) | ✅ |
 | 3 | GET by orgnr and search with paging from the database: parameter binding, `[AsParameters]`, `AddValidation` | ✅ |
-| 4 | MOD11 validation with xUnit tests | ⏳ |
+| 4 | MOD11 validation with xUnit tests; 400 vs 404; the OpenAPI crash fixed with `[property: …]` | ✅ |
 | 5 | Typed Brreg client with resilience | ⏳ |
 | 6 | Importer, `import_runs`, `IImportQueue` + in-memory queue, background worker | ⏳ |
 | 7 | Roles and **persons**: one person row per name + birth date, search a person's companies | ⏳ |
@@ -324,3 +324,66 @@ private static async Task<Results<Ok<CompanyDto>, NotFound>> GetByOrgnr(
 | Forgot `AddValidation()`, so `?pagesize=600` returned 600 rows | Minimal APIs don't validate unless validation is registered. |
 | `using Microsoft.AspNetCore.Mvc.RazorPages;` | An auto-import guessed Razor Pages' own `PageResult` before my file existed. Check what Tab adds. |
 | File `PageRestult.cs` | The file name doesn't affect the build, but searching for it fails. Renamed. |
+
+## Step 4: MOD11 validation, with xUnit tests
+
+**Spotlight: unit tests on a pure function.** `Orgnr.IsValid` takes a string and returns a bool: no
+database, no HTTP, no DI, so it can be tested in milliseconds with every edge case. The rule lives in
+`Domain/`, apart from HTTP and EF; the endpoint only uses it. `[Theory]` + `[InlineData]` = one test per
+row; `[Fact]` = one test, no input.
+
+```bash
+cd practice3
+dotnet new xunit -n Practice3.Tests
+dotnet sln add Practice3.Tests          # the solution now lists 2 projects
+cd Practice3.Tests
+dotnet add reference ../Practice3.Api   # project reference: the tests can use the API's classes
+rm UnitTest1.cs
+```
+
+**`Practice3.Api/Domain/Orgnr.cs`** and **`Practice3.Tests/OrgnrTests.cs`:** the same code as practice2
+step 5 (weights `3 2 7 6 5 4 3 2`; `11 − sum % 11`, 11 → 0, 10 → never valid; 3 valid rows, 6 invalid
+rows each breaking one rule, and the check-digit-10 `[Fact]`). `dotnet test` → 10 passed.
+
+**`CompanyEndpoints.cs`:**
+```csharp
+group.MapGet("/{orgnr}", GetByOrgnr)
+    .ProducesProblem(StatusCodes.Status400BadRequest);
+
+private static async Task<Results<Ok<CompanyDto>, NotFound, ProblemHttpResult>> GetByOrgnr(
+    string orgnr, AppDbContext db, CancellationToken ct)
+{
+    if (!Orgnr.IsValid(orgnr))
+    {
+        return TypedResults.Problem(
+            statusCode: StatusCodes.Status400BadRequest,
+            title: "Invalid organisation number",
+            detail: "An organisation number is nine digits with a valid MOD11 check digit.");
+    }
+    // ... the query as before
+}
+```
+
+### Why it's built this way
+- **400 vs 404:** before this step `123` went to the database and came back 404. Now it never reaches
+  the database. 400 = "your input can never be right"; 404 = "valid, but we don't have it" (`923609016`).
+- **`.ProducesProblem(400)`:** `Ok<T>` and `NotFound` describe themselves to OpenAPI, but a
+  `ProblemHttpResult` can carry any status code, so the 400 has to be declared on the route.
+- **The OpenAPI crash (a bug from step 3):** `/openapi/v1.json` returned 500, `InvalidCastException …
+  ValidationAttribute`. On a positional record, `[Range]` lands on the **constructor parameter**; the
+  validator reads it there fine (so `?pageSize=500` still gave 400), but the OpenAPI generator
+  (10.0.15) crashes on it. Two readers, one attribute, one bug. Fix: `[property: Range(1, 100)] int
+  PageSize = 20` puts it on the generated **property**. Rule: on a positional record, attributes that
+  tools read from properties need `property:` (validation, and `[JsonPropertyName]` too).
+- **Why not the `{ get; init; }` style instead?** With `[AsParameters]`, a non-nullable `int Page {
+  get; init; } = 1` counts as required (missing `page` → 400). The constructor default `= 1` is a real
+  optional default.
+
+### Checked
+- `dotnet test` → 10 passed. `/123` → 400 "Invalid organisation number"; `/912855414` → 200;
+  `/923609016` → 404; `?pageSize=500` → 400; `/openapi/v1.json` → 200 with 200, 400 and 404 for `{orgnr}`.
+
+### Mistakes
+| Mistake | Lesson |
+|---|---|
+| (from step 3) never opened `/openapi/v1.json`, so a 500 there went unnoticed | Add the OpenAPI document to the check list of any step that changes a contract. |

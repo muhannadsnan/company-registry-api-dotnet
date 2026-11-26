@@ -2,6 +2,7 @@ using Microsoft.AspNetCore.Http.HttpResults;
 using Microsoft.EntityFrameworkCore;
 using Practice3.Api.Contracts;
 using Practice3.Api.Data;
+using Practice3.Api.Domain;
 
 namespace Practice3.Api.Endpoints;
 
@@ -12,7 +13,8 @@ public static class CompanyEndpoints
         var group = app.MapGroup("/api/companies");
 
         group.MapGet("/", Search);
-        group.MapGet("/{orgnr}", GetByOrgnr);
+        group.MapGet("/{orgnr}", GetByOrgnr)
+            .ProducesProblem(StatusCodes.Status400BadRequest);
     }
 
     private static async Task<Ok<PageResult<CompanyDto>>> Search(
@@ -41,9 +43,17 @@ public static class CompanyEndpoints
         return TypedResults.Ok(new PageResult<CompanyDto>(items, query.Page, query.PageSize, total));
     }
 
-    private static async Task<Results<Ok<CompanyDto>, NotFound>> GetByOrgnr(
+    private static async Task<Results<Ok<CompanyDto>, NotFound, ProblemHttpResult>> GetByOrgnr(
         string orgnr, AppDbContext db, CancellationToken ct)
     {
+        if (!Orgnr.IsValid(orgnr))
+        {
+            return TypedResults.Problem(
+                statusCode: StatusCodes.Status400BadRequest,
+                title: "Invalid organisation number",
+                detail: "An organisation number is nine digits with a valid MOD11 check digit.");
+        }
+
         var company = await db.Companies
             .AsNoTracking()
             .Where(c => c.Orgnr == orgnr)

@@ -1,3 +1,4 @@
 <Solution>
   <Project Path="Practice3.Api/Practice3.Api.csproj" />
+  <Project Path="Practice3.Tests/Practice3.Tests.csproj" />
 </Solution>
