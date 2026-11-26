@@ -15,7 +15,7 @@ earlier rounds are in [PRACTICE2-NOTES.md](PRACTICE2-NOTES.md).
 | 4 | MOD11 validation with xUnit tests; 400 vs 404; the OpenAPI crash fixed with `[property: …]` | ✅ |
 | 5 | Typed Brreg client with resilience; an inline lambda test endpoint | ✅ |
 | 6a | Importer: validate, then upsert page by page with change tracking; a temporary POST to run it | ✅ |
-| 6b | `import_runs`, `IImportQueue` + in-memory queue, background worker, 202/409 endpoints | ⏳ |
+| 6b | `import_runs`, `IImportQueue` + in-memory queue, background worker, 202/409 endpoints | ✅ |
 | 7 | Roles and **persons**: one person row per name + birth date, search a person's companies | ⏳ |
 | 8 | Users, login, JWT, scope policies, a fallback policy | ⏳ |
 | 9 | Correlation id middleware and structured logs, carried into the worker | ⏳ |
@@ -541,3 +541,79 @@ app.MapPost("/api/import-test", (CompanyImporter importer, CancellationToken ct)
 | Save/Clear/break inside the `foreach`, `return` inside the `for` → CS0161 + "unreachable code" | Check where each block closes. Had it compiled: `SaveChanges` per row, and `Clear()` after the first row detaches the loaded companies, so later changes are `Detached`, counted "unchanged" and **silently lost**. |
 | `MapGet` for an endpoint that writes | Writes are POST (or PUT/PATCH/DELETE). |
 | `ImportSummery`, a stray `using System.Formats.Asn1;` | Rename with F2; a wrong auto-import isn't removed while the file has errors. |
+
+## Step 6b: the import as a background job
+
+**Spotlight: BackgroundService and a scope per run (concept 1, DI lifetimes).** A `BackgroundService`
+(`AddHostedService`) lives as long as the app, so it's effectively a singleton. `AppDbContext` is scoped:
+short-lived and not thread-safe. Putting it into the worker's constructor makes a **captive dependency**
+(one DbContext for the whole lifetime of the app), and ASP.NET refuses to start in Development when it sees
+one. So the worker takes `IServiceScopeFactory` and creates **one scope per run**: a fresh DbContext and
+importer, disposed when the run ends. Interview line: "a long-lived service creates short-lived scopes".
+
+**202 Accepted** = "I've taken the job, it isn't done yet". The `Location` header points to its status
+(`GET /api/imports/1`): the async request-reply pattern. Same picture as PHP's jobs table + cron worker,
+but the worker runs inside the app and waits on a queue.
+
+**Files:**
+- `Data/ImportRun.cs`: `enum ImportStatus` (Queued, Running, Succeeded, Failed, Abandoned) and the entity
+  with counts, `Error`, and `static readonly ImportStatus[] ActiveStatuses = [Queued, Running]`.
+  `ActiveStatuses.Contains(r.Status)` becomes `WHERE status IN ('Queued', 'Running')`; a static field
+  isn't a column.
+- `Data/Configurations/ImportRunConfiguration.cs`: `Status` stored as text: `HasConversion<string>().HasMaxLength(20)`.
+- `AppDbContext`: `DbSet<ImportRun> ImportRuns`. Migration `Imports`.
+- `Import/IImportQueue.cs`: `ValueTask EnqueueAsync(long runId, CancellationToken ct)`.
+- `Import/InMemoryImportQueue.cs`: a `Channel<long>`; `EnqueueAsync` writes, `ReadAllAsync` reads.
+- `Import/ImportWorker.cs`: marks unfinished runs Abandoned on startup (one `ExecuteUpdateAsync`), then
+  `await foreach` over the queue: scope → Running → `importer.RunAsync` in try/catch → `Attach(run)` →
+  Succeeded/Failed + counts → `SaveChangesAsync(CancellationToken.None)`.
+- `Contracts/ImportRunDto.cs`, `Endpoints/ImportEndpoints.cs`: `POST /api/imports` → 202 or 409,
+  `GET /api/imports/{id:long}` → 200/404, `GET /api/imports` → the newest 20.
+
+**`Program.cs`:**
+```csharp
+// One queue instance, reachable by two types: the endpoint writes through the interface,
+// the worker reads from the class.
+builder.Services.AddSingleton<InMemoryImportQueue>();
+builder.Services.AddSingleton<IImportQueue>(sp => sp.GetRequiredService<InMemoryImportQueue>());
+builder.Services.AddHostedService<ImportWorker>();
+...
+ImportEndpoints.Map(app);   // the temporary import-test endpoint is gone
+```
+
+### Why it's built this way
+- **Two registrations, one instance:** `AddSingleton<IImportQueue, InMemoryImportQueue>()` would register
+  an instance for the interface only; the worker asks for the class and would get a second queue. The
+  endpoint would write to queue A while the worker waited on queue B forever.
+- **The interface** is there for step 11 (RabbitMQ implements it) and as a test seam (a fake that records
+  ids). It forces the public method signatures, not the inside of the class. With one implementation it
+  adds nothing yet. Interview line: "an interface when there's a second implementation or a test seam,
+  not by default".
+- **The endpoint takes the interface, the worker the class:** the endpoint can only enqueue; reading is
+  specific to the in-memory queue (RabbitMQ gets its own consumer).
+- **One file per public type:** a convention, not a rule. You find a type by its file name, and git
+  history stays per class. The folder `Import/` says they belong together.
+- **Save before enqueue:** the worker looks the run up by its id.
+- **Abandoned on startup:** the in-memory queue is empty after a restart, so a Queued/Running row would
+  block every new import with 409.
+- **`Attach(run)`:** the importer's `Clear()` also detached `run` (the 6a lesson, from the other side).
+- **`CancellationToken.None` for the last save:** record the result even while the app is stopping.
+- **`{id:long}`** is a route constraint: `/api/imports/abc` → 404, not a binding error. **`AsNoTracking()`**
+  for read-only queries: no snapshot.
+- **`ValueTask`** = a struct version of `Task`, no heap object when the work finishes at once.
+  `Channel.WriteAsync` returns one, so we pass it through. Await it exactly once.
+- **Known gap:** two POSTs at the same moment can both pass the 409 check. That's harmless here: the
+  worker runs them one after the other, and the import is idempotent.
+
+### Checked
+- Build 0 warnings, `dotnet format` clean, 10 tests pass.
+- On a scratch database: POST → `202` + `Location: /api/imports/1`; a second POST → 409; run 1 →
+  Succeeded, read 7194; `/999` → 404; `/api/import-test` → 404; OpenAPI 200.
+- POST, hard-stop the app, start it: `Marked 1 unfinished import run(s) as Abandoned`, the run shows
+  Abandoned, and a new POST → 202.
+
+### Mistakes
+| Mistake | Lesson |
+|---|---|
+| `ImportEndpoints.Map(app);` missing in Program.cs | A minimal API endpoint exists only once something maps it. Every endpoint class needs its `Map` call. |
+| The migration was made while the property was `FinishAt`, then renamed to `FinishedAt` → "pending model changes" | Run `migrations add` after the entity is final. If it isn't committed yet: `database update InitialCreate`, `migrations remove`, `migrations add` again. Once it's shared, add a new migration instead. |

@@ -22,6 +22,12 @@ builder.Services.AddHttpClient<BrregClient>(http =>
 
 builder.Services.AddScoped<CompanyImporter>();
 
+// One queue instance, reachable by two types: the endpoint writes through the interface,
+// the worker reads from the class.
+builder.Services.AddSingleton<InMemoryImportQueue>();
+builder.Services.AddSingleton<IImportQueue>(sp => sp.GetRequiredService<InMemoryImportQueue>());
+builder.Services.AddHostedService<ImportWorker>();
+
 var app = builder.Build();
 
 app.UseStatusCodePages(); // an error response with no body gets a body
@@ -33,7 +39,6 @@ if (app.Environment.IsDevelopment())
 }
 
 CompanyEndpoints.Map(app);
-app.MapPost("/api/import-test", (CompanyImporter importer, CancellationToken ct)
-    => importer.RunAsync(ct));
+ImportEndpoints.Map(app);
 
 app.Run();
