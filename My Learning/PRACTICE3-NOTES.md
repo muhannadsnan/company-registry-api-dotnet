@@ -18,7 +18,7 @@ earlier rounds are in [PRACTICE2-NOTES.md](PRACTICE2-NOTES.md).
 | 6b | `import_runs`, `IImportQueue` + in-memory queue, background worker, 202/409 endpoints | ✅ |
 | 7a | `persons` and `roles` tables: relationships, a unique index, a check constraint | ✅ |
 | 7b | The roles import: one Brreg call per company, a few at a time; find-or-create persons | ✅ |
-| 7c | `GET /api/companies/{orgnr}/roles` and a person search with their companies | ⏳ |
+| 7c | `GET /api/companies/{orgnr}/roles` and a person search with their companies | ✅ |
 | 8 | Users, login, JWT, scope policies, a fallback policy | ⏳ |
 | 9 | Correlation id middleware and structured logs, carried into the worker | ⏳ |
 | 10 | Integration tests: `WebApplicationFactory`, Testcontainers, a fake Brreg | ⏳ |
@@ -690,8 +690,8 @@ Migration `RolesAndPersons`; `dotnet ef migrations script Imports RolesAndPerson
   corrected. Rule: a key must never change. `orgnr` stays the companies' key because the state assigns it
   and it never changes.
 - **Name + full birth date** identify a person (the fødselsnummer isn't public). The birth year alone
-  would merge two "Ole Hansen, 1970". The API will show only the year (7c): store what you need to
-  identify, show what you need to display.
+  would merge two "Ole Hansen, 1970". In 7c the API shows the full date too (a choice; showing only
+  the year would be data minimisation).
 - **`HasOne` / `WithMany`** read as "this side has one of that, the other side has many of this". An empty
   `WithMany()` means "no list property on that side", not "no roles". One relationship = one
   configuration, from either side; the usual convention is the side with the FK, but keep it in one place.
@@ -779,3 +779,59 @@ The worker runs it after the company import (roles need the companies), and `imp
 
 ### Mistakes
 None in the code. Tidied: extra blank lines and a leftover `// new` comment.
+
+## Step 7c: a company's roles, and a person search
+
+**Spotlight: projection with `Select`, and N+1.** `Include(r => r.Person)` loads whole entities, and
+you map them in C#. A **projection** (`.Select(r => new Dto(...))`) lets EF write SQL that reads only
+those columns, with the JOIN done in the database. **N+1** is the classic ORM trap: 1 query for 20
+persons, then 1 query per person for their roles = 21 queries. The nested `p.Roles.Select(...)` inside
+the outer `Select` is still **one** query: the page of persons as a subquery (`LIMIT/OFFSET`), with
+roles and companies LEFT JOINed. Interview line: "project to DTOs in the query; let the database join;
+watch for N+1".
+
+**New:** `Contracts/RoleDto.cs` (`CompanyRoleDto`, `PersonDto`, `PersonRoleDto`),
+`Contracts/PersonSearchQuery.cs`, `GET /api/companies/{orgnr}/roles` in `CompanyEndpoints`,
+`Endpoints/PersonEndpoints.cs` with `GET /api/persons?name=…`, and `PersonEndpoints.Map(app)`.
+
+```csharp
+// A company's roles: roles LEFT JOIN persons
+.Select(r => new CompanyRoleDto(r.RoleType, r.Resigned, r.PersonId,
+    r.Person != null ? r.Person.Name : null,
+    r.Person != null ? r.Person.BirthDate : null,   // DateOnly? : a unit's role has no person
+    r.UnitOrgnr, r.UnitName))
+
+// Persons with their companies: one query, no N+1
+.Select(p => new PersonDto(p.Id, p.Name, p.BirthDate,
+    p.Roles.OrderBy(r => r.Company!.Name)
+        .Select(r => new PersonRoleDto(r.Orgnr, r.Company!.Name, r.RoleType, r.Resigned))
+        .ToList()))
+```
+
+### Why it's built this way
+- **The 404 check before the roles query:** an empty list must mean "no roles", not "no such company".
+- **`r.Person != null ? … : null`:** a unit's role has no person, so the LEFT JOIN gives NULL. The
+  check makes the value a `DateOnly?`, so the DTO field is nullable.
+- **The full birth date in both DTOs (your choice):** consistent, and it's what Brreg publishes. The
+  alternative is data minimisation: show only the year (`BirthDate.Year` → `date_part('year', …)` in
+  SQL), since the person's `id` already tells two "Ole Hansen" apart. Interview line: "we store the full
+  date for identity; whether to expose it is a privacy decision, not a technical one"
+- **`Name` required, min 2 letters:** a search can't list every person. A missing non-nullable string
+  with `[AsParameters]` → 400 "Required parameter" (`BadHttpRequestException`); `name=a` → 400 from
+  `AddValidation`.
+- **`ThenBy(p => p.BirthDate)`:** a stable order when two persons share a name, so paging doesn't skip
+  or repeat anyone.
+
+### Checked
+- Build 0 errors, `dotnet format` clean, 10 tests pass.
+- `/api/companies/912855414/roles`: a LEDE person with `birthDate` 1971-11-24 and a REGN unit
+  (879906792, `birthDate` null).
+  `/123/roles` → 400, `/923609016/roles` → 404.
+- `/api/persons?name=hansen&pageSize=2`: `totalCount` 220, each person with roles and company names.
+  No `name`, `name=a` and `pageSize=500` → 400. OpenAPI 200.
+- The log: the person search is one SELECT (`LIMIT … LEFT JOIN (roles INNER JOIN companies)`) plus
+  the COUNT.
+
+### Mistakes
+- `CompanyRoleDto` returned the full date while `PersonDto` and the comment said the year. Made it
+  consistent: the full `DateOnly` birth date in both DTOs, and the comment updated.

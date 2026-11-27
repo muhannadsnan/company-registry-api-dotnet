@@ -15,6 +15,8 @@ public static class CompanyEndpoints
         group.MapGet("/", Search);
         group.MapGet("/{orgnr}", GetByOrgnr)
             .ProducesProblem(StatusCodes.Status400BadRequest);
+        group.MapGet("/{orgnr}/roles", GetRoles)
+            .ProducesProblem(StatusCodes.Status400BadRequest);
     }
 
     private static async Task<Ok<PageResult<CompanyDto>>> Search(
@@ -61,5 +63,38 @@ public static class CompanyEndpoints
             .FirstOrDefaultAsync(ct);
 
         return company is null ? TypedResults.NotFound() : TypedResults.Ok(company);
+    }
+
+    private static async Task<Results<Ok<List<CompanyRoleDto>>, NotFound, ProblemHttpResult>> GetRoles(
+        string orgnr, AppDbContext db, CancellationToken ct)
+    {
+        if (!Orgnr.IsValid(orgnr))
+        {
+            return TypedResults.Problem(
+                statusCode: StatusCodes.Status400BadRequest,
+                title: "Invalid organisation number",
+                detail: "An organisation number is nine digits with a valid MOD11 check digit.");
+        }
+
+        // An empty list must mean "no roles", not "no such company".
+        if (!await db.Companies.AnyAsync(c => c.Orgnr == orgnr, ct))
+            return TypedResults.NotFound();
+
+        // A projection: EF writes one SELECT with a LEFT JOIN to persons and reads only these columns.
+        var roles = await db.Roles
+            .Where(r => r.Orgnr == orgnr)
+            .OrderBy(r => r.Resigned)
+            .ThenBy(r => r.RoleType)
+            .Select(r => new CompanyRoleDto(
+                r.RoleType,
+                r.Resigned,
+                r.PersonId,
+                r.Person != null ? r.Person.Name : null,
+                r.Person != null ? r.Person.BirthDate : null,
+                r.UnitOrgnr,
+                r.UnitName))
+            .ToListAsync(ct);
+
+        return TypedResults.Ok(roles);
     }
 }

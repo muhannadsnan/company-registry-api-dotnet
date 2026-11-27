@@ -41,5 +41,6 @@ if (app.Environment.IsDevelopment())
 
 CompanyEndpoints.Map(app);
 ImportEndpoints.Map(app);
+PersonEndpoints.Map(app);
 
 app.Run();
