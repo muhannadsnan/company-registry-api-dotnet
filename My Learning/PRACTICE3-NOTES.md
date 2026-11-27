@@ -16,7 +16,9 @@ earlier rounds are in [PRACTICE2-NOTES.md](PRACTICE2-NOTES.md).
 | 5 | Typed Brreg client with resilience; an inline lambda test endpoint | ✅ |
 | 6a | Importer: validate, then upsert page by page with change tracking; a temporary POST to run it | ✅ |
 | 6b | `import_runs`, `IImportQueue` + in-memory queue, background worker, 202/409 endpoints | ✅ |
-| 7 | Roles and **persons**: one person row per name + birth date, search a person's companies | ⏳ |
+| 7a | `persons` and `roles` tables: relationships, a unique index, a check constraint | ✅ |
+| 7b | The roles import: one Brreg call per company, a few at a time; find-or-create persons | ⏳ |
+| 7c | `GET /api/companies/{orgnr}/roles` and a person search with their companies | ⏳ |
 | 8 | Users, login, JWT, scope policies, a fallback policy | ⏳ |
 | 9 | Correlation id middleware and structured logs, carried into the worker | ⏳ |
 | 10 | Integration tests: `WebApplicationFactory`, Testcontainers, a fake Brreg | ⏳ |
@@ -617,3 +619,98 @@ ImportEndpoints.Map(app);   // the temporary import-test endpoint is gone
 |---|---|
 | `ImportEndpoints.Map(app);` missing in Program.cs | A minimal API endpoint exists only once something maps it. Every endpoint class needs its `Map` call. |
 | The migration was made while the property was `FinishAt`, then renamed to `FinishedAt` → "pending model changes" | Run `migrations add` after the entity is final. If it isn't committed yet: `database update InitialCreate`, `migrations remove`, `migrations add` again. Once it's shared, add a new migration instead. |
+
+## Step 7a: the `persons` and `roles` tables
+
+**Spotlight: relationships and rules in the database.** Practice2 copied the person's name into every role
+row. Now a person is **one row** in `persons`, and a role **points to it** (`person_id`). A role has
+**foreign key properties** (`Orgnr`, `PersonId`) and **navigation properties** (`Company`, `Person`): object
+references EF fills from those keys. Three rules live **in the database**, not only in the code: a
+**unique index** (one person per name + birth date), a **check constraint** (the holder is a person *or* a
+unit), and **delete behaviour** (a company's roles go with it; a person who still has roles can't be
+deleted). Interview line: "the code can have a bug, or there can be a second writer; the database is the
+last guard".
+
+**`Data/Person.cs`** and **`Data/Role.cs`:**
+```csharp
+public class Person
+{
+    public long Id { get; set; }
+    public required string Name { get; set; }
+    public DateOnly BirthDate { get; set; }
+    public List<Role> Roles { get; set; } = [];
+}
+
+public class Role
+{
+    public long Id { get; set; }
+    public required string Orgnr { get; set; }
+    public required string RoleType { get; set; }   // DAGL, LEDE, MEDL, REVI …
+    public bool Resigned { get; set; }
+
+    // The holder is either a person or another unit (an auditing firm, a parent company), never both.
+    public long? PersonId { get; set; }
+    public Person? Person { get; set; }
+    public string? UnitOrgnr { get; set; }
+    public string? UnitName { get; set; }
+    public Company? Company { get; set; }
+}
+```
+`Company` got `public List<Role> Roles { get; set; } = [];`.
+
+**The relationships**, each configured once, from one side:
+```csharp
+// CompanyConfiguration: many roles per company. Required FK → cascade delete by default.
+company.HasMany(c => c.Roles)
+    .WithOne(r => r.Company)
+    .HasForeignKey(r => r.Orgnr);
+
+// RoleConfiguration: many roles per person; a person with roles can't be deleted.
+role.HasOne(r => r.Person)
+    .WithMany(p => p.Roles)
+    .HasForeignKey(r => r.PersonId)
+    .OnDelete(DeleteBehavior.Restrict);
+
+// "Exactly one of the two is empty" (XOR). Raw SQL, so column names.
+role.ToTable(t => t.HasCheckConstraint("ck_roles_person_or_unit",
+    "(person_id IS NULL) <> (unit_orgnr IS NULL)"));
+role.HasIndex(r => r.RoleType);
+
+// PersonConfiguration
+person.HasIndex(p => new { p.Name, p.BirthDate }).IsUnique();
+```
+Migration `RolesAndPersons`; `dotnet ef migrations script Imports RolesAndPersons` shows the SQL first.
+
+### Why it's built this way
+- **`roles` is the m-m between persons and companies**: a junction (pivot) table with its own columns
+  (`role_type`, `resigned`). Company → roles 1-m, person → roles 1-m. Company + holder + role type
+  identifies one role; `Id` is just a short handle.
+- **Surrogate key + unique index**, not a composite key of name + birth date, and not a combined string id:
+  every role would carry the person's name as its FK again, and the key would change when a name is
+  corrected. Rule: a key must never change. `orgnr` stays the companies' key because the state assigns it
+  and it never changes.
+- **Name + full birth date** identify a person (the fødselsnummer isn't public). The birth year alone
+  would merge two "Ole Hansen, 1970". The API will show only the year (7c): store what you need to
+  identify, show what you need to display.
+- **`HasOne` / `WithMany`** read as "this side has one of that, the other side has many of this". An empty
+  `WithMany()` means "no list property on that side", not "no roles". One relationship = one
+  configuration, from either side; the usual convention is the side with the FK, but keep it in one place.
+- **FK property + navigation, both:** the FK for writing and filtering (`Orgnr = orgnr`), the navigation
+  for reading. Without the FK, EF makes a shadow property; inserts then need a `Company` object, and
+  reading the key needs `EF.Property<string>(r, "Orgnr")`.
+- **`UnitOrgnr` is plain data, not a navigation:** the unit (an Oslo auditing firm) usually isn't in our table.
+- **No unique index on roles** (yet): unit holders have `person_id` NULL, and NULLs don't collide; 7b
+  replaces a company's roles as a whole anyway.
+
+### Checked
+- The migration SQL: both tables, `ck_roles_person_or_unit`, FKs with `CASCADE` and `RESTRICT`, the unique index.
+- In psql, inside a transaction that was rolled back: a duplicate person, a role with neither holder, a
+  role with both, and deleting a person who has a role were all refused; a valid role was accepted.
+  0 test rows left.
+- Build 0 warnings, `dotnet format` clean, `/api/companies` still 200.
+
+### Mistakes
+| Mistake | Lesson |
+|---|---|
+| `HasMany(…).HasForeignKey(…)` without `WithOne` (in the question) | After `HasMany`, EF needs the other end first: `HasMany(c => c.Roles).WithOne(r => r.Company).HasForeignKey(…)`. |
+| `company.HasMany(r => r.Roles)` without `Roles` on `Company` | The configuration links properties; it doesn't create them. Add the list to the class. |

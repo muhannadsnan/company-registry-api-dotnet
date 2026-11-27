@@ -108,6 +108,124 @@ namespace Practice3.Api.Data.Migrations
 
                     b.ToTable("import_runs", (string)null);
                 });
+
+            modelBuilder.Entity("Practice3.Api.Data.Person", b =>
+                {
+                    b.Property<long>("Id")
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("bigint")
+                        .HasColumnName("id");
+
+                    NpgsqlPropertyBuilderExtensions.UseIdentityByDefaultColumn(b.Property<long>("Id"));
+
+                    b.Property<DateOnly>("BirthDate")
+                        .HasColumnType("date")
+                        .HasColumnName("birth_date");
+
+                    b.Property<string>("Name")
+                        .IsRequired()
+                        .HasMaxLength(300)
+                        .HasColumnType("character varying(300)")
+                        .HasColumnName("name");
+
+                    b.HasKey("Id")
+                        .HasName("pk_persons");
+
+                    b.HasIndex("Name", "BirthDate")
+                        .IsUnique()
+                        .HasDatabaseName("ix_persons_name_birth_date");
+
+                    b.ToTable("persons", (string)null);
+                });
+
+            modelBuilder.Entity("Practice3.Api.Data.Role", b =>
+                {
+                    b.Property<long>("Id")
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("bigint")
+                        .HasColumnName("id");
+
+                    NpgsqlPropertyBuilderExtensions.UseIdentityByDefaultColumn(b.Property<long>("Id"));
+
+                    b.Property<string>("Orgnr")
+                        .IsRequired()
+                        .HasMaxLength(9)
+                        .HasColumnType("character(9)")
+                        .HasColumnName("orgnr")
+                        .IsFixedLength();
+
+                    b.Property<long?>("PersonId")
+                        .HasColumnType("bigint")
+                        .HasColumnName("person_id");
+
+                    b.Property<bool>("Resigned")
+                        .HasColumnType("boolean")
+                        .HasColumnName("resigned");
+
+                    b.Property<string>("RoleType")
+                        .IsRequired()
+                        .HasMaxLength(10)
+                        .HasColumnType("character varying(10)")
+                        .HasColumnName("role_type");
+
+                    b.Property<string>("UnitName")
+                        .HasMaxLength(500)
+                        .HasColumnType("character varying(500)")
+                        .HasColumnName("unit_name");
+
+                    b.Property<string>("UnitOrgnr")
+                        .HasMaxLength(9)
+                        .HasColumnType("character(9)")
+                        .HasColumnName("unit_orgnr")
+                        .IsFixedLength();
+
+                    b.HasKey("Id")
+                        .HasName("pk_roles");
+
+                    b.HasIndex("Orgnr")
+                        .HasDatabaseName("ix_roles_orgnr");
+
+                    b.HasIndex("PersonId")
+                        .HasDatabaseName("ix_roles_person_id");
+
+                    b.HasIndex("RoleType")
+                        .HasDatabaseName("ix_roles_role_type");
+
+                    b.ToTable("roles", null, t =>
+                        {
+                            t.HasCheckConstraint("ck_roles_person_or_unit", "(person_id IS NULL) <> (unit_orgnr IS NULL)");
+                        });
+                });
+
+            modelBuilder.Entity("Practice3.Api.Data.Role", b =>
+                {
+                    b.HasOne("Practice3.Api.Data.Company", "Company")
+                        .WithMany("Roles")
+                        .HasForeignKey("Orgnr")
+                        .OnDelete(DeleteBehavior.Cascade)
+                        .IsRequired()
+                        .HasConstraintName("fk_roles_companies_orgnr");
+
+                    b.HasOne("Practice3.Api.Data.Person", "Person")
+                        .WithMany("Roles")
+                        .HasForeignKey("PersonId")
+                        .OnDelete(DeleteBehavior.Restrict)
+                        .HasConstraintName("fk_roles_persons_person_id");
+
+                    b.Navigation("Company");
+
+                    b.Navigation("Person");
+                });
+
+            modelBuilder.Entity("Practice3.Api.Data.Company", b =>
+                {
+                    b.Navigation("Roles");
+                });
+
+            modelBuilder.Entity("Practice3.Api.Data.Person", b =>
+                {
+                    b.Navigation("Roles");
+                });
 #pragma warning restore 612, 618
         }
     }

@@ -11,5 +11,10 @@ public class CompanyConfiguration : IEntityTypeConfiguration<Company>
         company.Property(c => c.Orgnr).HasMaxLength(9).IsFixedLength(); // char(9)
         company.Property(c => c.Name).HasMaxLength(500);
         company.Property(c => c.OrgForm).HasMaxLength(10);
+
+        // Many roles per company. Deleting a company deletes its roles.
+        company.HasMany(c => c.Roles)
+            .WithOne(r => r.Company)
+            .HasForeignKey(r => r.Orgnr);   // required FK → cascade delete is already the default
     }
 }
