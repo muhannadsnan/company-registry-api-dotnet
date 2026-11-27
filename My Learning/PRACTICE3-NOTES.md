@@ -17,7 +17,7 @@ earlier rounds are in [PRACTICE2-NOTES.md](PRACTICE2-NOTES.md).
 | 6a | Importer: validate, then upsert page by page with change tracking; a temporary POST to run it | ✅ |
 | 6b | `import_runs`, `IImportQueue` + in-memory queue, background worker, 202/409 endpoints | ✅ |
 | 7a | `persons` and `roles` tables: relationships, a unique index, a check constraint | ✅ |
-| 7b | The roles import: one Brreg call per company, a few at a time; find-or-create persons | ⏳ |
+| 7b | The roles import: one Brreg call per company, a few at a time; find-or-create persons | ✅ |
 | 7c | `GET /api/companies/{orgnr}/roles` and a person search with their companies | ⏳ |
 | 8 | Users, login, JWT, scope policies, a fallback policy | ⏳ |
 | 9 | Correlation id middleware and structured logs, carried into the worker | ⏳ |
@@ -714,3 +714,68 @@ Migration `RolesAndPersons`; `dotnet ef migrations script Imports RolesAndPerson
 |---|---|
 | `HasMany(…).HasForeignKey(…)` without `WithOne` (in the question) | After `HasMany`, EF needs the other end first: `HasMany(c => c.Roles).WithOne(r => r.Company).HasForeignKey(…)`. |
 | `company.HasMany(r => r.Roles)` without `Roles` on `Company` | The configuration links properties; it doesn't create them. Add the list to the class. |
+
+## Step 7b: the roles import
+
+**Spotlight: concurrency with `Task.WhenAll`, and an explicit transaction.** Brreg has one roles URL per
+company: 7,196 calls. `GetRolesAsync(orgnr)` **without `await`** starts the call and returns a `Task` (a
+promise of the result); start 5, then `await Task.WhenAll(...)` waits for all of them. Five calls run at
+once and the code stays simple (5, not 500: be polite to Brreg). Roles have no id in Brreg to upsert on,
+so a company's roles are **replaced**: delete, then insert. `ExecuteDeleteAsync` runs at once, outside
+`SaveChanges`; without `BeginTransactionAsync` + `CommitAsync`, a crash between the two would leave the
+company with no roles.
+
+**Brreg:** `BrregRoles` → `Rollegrupper` → `Roller` → `BrregRole(Type, Person, Enhet, Avregistrert)`, a
+subset of the JSON (`rekkefolge`, `valgtAv`, `beskrivelse`, `erDoed` are skipped). `GetRolesAsync` uses
+`GetAsync` so it can treat 404 as "no roles", then `ReadFromJsonAsync` and `SelectMany` to flatten the groups.
+
+**`Import/RoleImporter.cs`** (the shape; full code in the file):
+```csharp
+foreach (var chunk in allOrgnrs.Chunk(ChunkSize))   // array_chunk
+{
+    // 1. Five calls at the same time
+    var calls = chunk.ToDictionary(orgnr => orgnr, orgnr => brreg.GetRolesAsync(orgnr, ct));
+    await Task.WhenAll(calls.Values);
+
+    // 2. The chunk's existing persons, one query, keyed by a tuple
+    var persons = await db.Persons.Where(p => names.Contains(p.Name))
+        .ToDictionaryAsync(p => (p.Name, p.BirthDate), ct);
+
+    // 3. Map: a unit → UnitOrgnr/UnitName; a person → find or create, then
+    role.Person = person;   // a new person has no Id yet: EF inserts it first and fills person_id
+    // no type, a bostyrer, or no birth date → skipped
+
+    // 4. Replace the chunk's roles, all or nothing
+    await using var transaction = await db.Database.BeginTransactionAsync(ct);
+    await db.Roles.Where(r => chunk.Contains(r.Orgnr)).ExecuteDeleteAsync(ct);
+    db.Roles.AddRange(newRoles);
+    await db.SaveChangesAsync(ct);
+    await transaction.CommitAsync(ct);
+    db.ChangeTracker.Clear();
+}
+// Persons with no roles left: DELETE … WHERE NOT EXISTS
+await db.Persons.Where(p => !p.Roles.Any()).ExecuteDeleteAsync(ct);
+```
+The worker runs it after the company import (roles need the companies), and `import_runs` got
+`roles_saved` (migration `ImportRunRolesSaved`); `RoleImporter` is registered scoped.
+
+### Why it's built this way
+- **The navigation on insert:** 7a's `Role.Person` pays off. `db.Persons.Add` is never called; EF finds
+  the new `Person` on the role and inserts the whole graph in the right order.
+- **One `Person` object per key, also inside a chunk:** the dictionary gets the new person straight away,
+  so someone in two companies of the same chunk isn't created twice (the unique index would refuse it).
+- **The tuple `(Name, BirthDate)`** as a dictionary key = two values as one key, typed (PHP: `"$name|$date"`).
+- **`.OfType<string>()`** drops nulls and turns `string?` into `string`.
+- **`!p.Roles.Any()`** uses `Person.Roles` inside a query → `WHERE NOT EXISTS (SELECT 1 FROM roles …)`.
+- **Skipped:** roles with no type, a bostyrer (no person, no unit), a person without a birth date; the
+  check constraint from 7a would refuse a role with neither holder anyway.
+
+### Checked
+- Build 0 warnings, `dotnet format` clean, 10 tests pass.
+- Your run 5: Succeeded in 72 s, `rolesSaved` 26,418; the tables have 26,418 roles and 8,918 persons;
+  the busiest person has 45 roles (one `persons` row).
+- Run 6: the same counts; 0 duplicate (name, birth date) pairs. Run 4 Abandoned by a restart mid-run.
+- Scratch copy from an empty database: 65 s for companies + roles, a second run identical.
+
+### Mistakes
+None in the code. Tidied: extra blank lines and a leftover `// new` comment.

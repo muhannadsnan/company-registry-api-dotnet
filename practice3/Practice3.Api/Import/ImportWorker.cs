@@ -19,7 +19,7 @@ public class ImportWorker(
             await using var scope = scopeFactory.CreateAsyncScope();
             var db = scope.ServiceProvider.GetRequiredService<AppDbContext>();
             var importer = scope.ServiceProvider.GetRequiredService<CompanyImporter>();
-
+            var roleImporter = scope.ServiceProvider.GetRequiredService<RoleImporter>();
             var run = await db.ImportRuns.FindAsync([runId], stoppingToken);
             if (run is null)
                 continue;
@@ -30,10 +30,12 @@ public class ImportWorker(
             logger.LogInformation("Import run {RunId} started", runId);
 
             ImportSummary? summary = null;
+            RoleImportSummary? roleSummary = null;
             string? error = null;
             try
             {
                 summary = await importer.RunAsync(stoppingToken);
+                roleSummary = await roleImporter.RunAsync(stoppingToken);   // roles need the companies first
             }
             catch (Exception ex) when (ex is not OperationCanceledException)
             {
@@ -53,6 +55,7 @@ public class ImportWorker(
             run.Updated = summary?.Updated ?? 0;
             run.Unchanged = summary?.Unchanged ?? 0;
             run.Rejected = summary?.Rejected ?? 0;
+            run.RolesSaved = roleSummary?.Saved ?? 0;
             run.FinishedAt = DateTimeOffset.UtcNow;
             await db.SaveChangesAsync(CancellationToken.None); // record the result even while stopping
 

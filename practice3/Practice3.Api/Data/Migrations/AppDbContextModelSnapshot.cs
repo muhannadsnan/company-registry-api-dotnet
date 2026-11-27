@@ -85,6 +85,10 @@ namespace Practice3.Api.Data.Migrations
                         .HasColumnType("integer")
                         .HasColumnName("rejected");
 
+                    b.Property<int>("RolesSaved")
+                        .HasColumnType("integer")
+                        .HasColumnName("roles_saved");
+
                     b.Property<DateTimeOffset?>("StartedAt")
                         .HasColumnType("timestamp with time zone")
                         .HasColumnName("started_at");
