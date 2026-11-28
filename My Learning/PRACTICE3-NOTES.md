@@ -19,7 +19,8 @@ earlier rounds are in [PRACTICE2-NOTES.md](PRACTICE2-NOTES.md).
 | 7a | `persons` and `roles` tables: relationships, a unique index, a check constraint | ✅ |
 | 7b | The roles import: one Brreg call per company, a few at a time; find-or-create persons | ✅ |
 | 7c | `GET /api/companies/{orgnr}/roles` and a person search with their companies | ✅ |
-| 8 | Users, login, JWT, scope policies, a fallback policy | ⏳ |
+| 8a | `users` table, `JwtOptions` validated at startup, `TokenService`, `POST /api/auth/login` | ✅ |
+| 8b | JWT validation, scope policies on the route groups, a fallback policy, 401 vs 403 | ⏳ |
 | 9 | Correlation id middleware and structured logs, carried into the worker | ⏳ |
 | 10 | Integration tests: `WebApplicationFactory`, Testcontainers, a fake Brreg | ⏳ |
 | 11 | **RabbitMQ**: publisher and consumer behind `IImportQueue`, the correlation id in the message headers | ⏳ |
@@ -835,3 +836,50 @@ watch for N+1".
 ### Mistakes
 - `CompanyRoleDto` returned the full date while `PersonDto` and the comment said the year. Made it
   consistent: the full `DateOnly` birth date in both DTOs, and the comment updated.
+
+## Step 8a: users, login, and the JWT
+
+**Spotlight: a password is hashed; a JWT is signed.** A hash can't be reversed: login hashes what the
+user typed with the salt stored inside the hash, and compares. `PasswordHasher` is PBKDF2, salted and slow
+on purpose (PHP's `password_hash` / `password_verify`). A JWT is **signed, not encrypted**: anyone can read
+the payload (base64url); the key gives integrity, so nobody without it can change or create a token. So no
+secrets in the claims, and since the API checks a token without the database, it can't be revoked before
+`exp`: keep it short-lived. (The long version is in practice2 steps 10–11c.)
+
+**New:** `Data/User.cs` + `UserConfiguration` (unique `username` varchar(50), `scopes` varchar(200),
+`password_hash` text), migration `Users`; `Auth/JwtOptions.cs` validated at startup, the key in
+user-secrets; `Auth/TokenService.cs`; `Contracts/AuthDtos.cs`; `Endpoints/AuthEndpoints.cs` with
+`POST /api/auth/login`. Package `Microsoft.AspNetCore.Authentication.JwtBearer` 10.0.15.
+
+```csharp
+private static async Task<Results<Ok<LoginResponse>, ProblemHttpResult>> Login(
+    LoginRequest request, AppDbContext db, IPasswordHasher<User> hasher, TokenService tokens,
+    CancellationToken ct)
+```
+
+### Why it's built this way
+- **Where each parameter comes from:** `LoginRequest` is a complex type on a POST, so it's read from the
+  JSON body (no `[FromBody]` needed). It's a DTO with the username and password, **not** the `User`
+  entity; the `User` is looked up from the database. `AppDbContext`, `IPasswordHasher<User>` and
+  `TokenService` are registered services, so they come from DI. `CancellationToken` is special: the
+  request's abort signal. Method injection per endpoint, instead of a controller's constructor.
+- **The same 401 for an unknown user and a wrong password:** no user enumeration.
+- **`== Failed`, not `!= Success`:** `SuccessRehashNeeded` also means the password was right.
+- **`ValidateOnStart`:** a missing or short key stops the app at boot (exit 134), not at the first login.
+- **Singletons:** `TokenService` and the hasher keep no per-request state and take only singletons.
+- **`traceId` in the 401:** ASP.NET's ProblemDetails adds the request's built-in W3C trace id
+  (`00-<trace id>-<span id>-00`, the `traceparent` format). It's per request and only in error bodies;
+  step 9 puts an id in every response and every log line, and carries it into the background worker.
+
+### Checked
+- Build 0 errors, `dotnet format` clean, 10 tests pass.
+- `\d users`: bigint id, varchar(50) username, text password_hash, unique `ix_users_username`; `admin`
+  and `reader` with 84-character PBKDF2 hashes.
+- Wrong password and unknown user → the same 401; `{}` and empty strings → 400 with both fields
+  required; `"  ADMIN "` → 200 as `admin` with both scopes. Companies still 200 without a token (until 8b).
+- A scratch copy with the key blanked (`Jwt__SigningKey=`) → `OptionsValidationException`, exit 134.
+
+### Mistakes
+- `"LifeøtimeMinutes"` in appsettings.json. **Binding silently ignores an unknown key**, so it ran on the
+  default 120 and nothing complained. Fixed. (A stricter option exists:
+  `.Bind(section, o => o.ErrorOnUnknownConfiguration = true)`.)

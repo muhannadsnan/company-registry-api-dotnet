@@ -8,6 +8,7 @@ public class AppDbContext(DbContextOptions<AppDbContext> options) : DbContext(op
     public DbSet<ImportRun> ImportRuns => Set<ImportRun>();
     public DbSet<Person> Persons => Set<Person>();
     public DbSet<Role> Roles => Set<Role>();
+    public DbSet<User> Users => Set<User>();
 
     protected override void OnModelCreating(ModelBuilder modelBuilder)
     {

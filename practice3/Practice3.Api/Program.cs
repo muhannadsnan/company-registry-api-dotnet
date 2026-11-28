@@ -1,4 +1,6 @@
+using Microsoft.AspNetCore.Identity;
 using Microsoft.EntityFrameworkCore;
+using Practice3.Api.Auth;
 using Practice3.Api.Brreg;
 using Practice3.Api.Data;
 using Practice3.Api.Endpoints;
@@ -29,6 +31,13 @@ builder.Services.AddSingleton<InMemoryImportQueue>();
 builder.Services.AddSingleton<IImportQueue>(sp => sp.GetRequiredService<InMemoryImportQueue>());
 builder.Services.AddHostedService<ImportWorker>();
 
+builder.Services.AddOptions<JwtOptions>()
+    .Bind(builder.Configuration.GetSection(JwtOptions.Section))
+    .ValidateDataAnnotations()
+    .ValidateOnStart();
+builder.Services.AddSingleton<TokenService>();
+builder.Services.AddSingleton<IPasswordHasher<User>, PasswordHasher<User>>();
+
 var app = builder.Build();
 
 app.UseStatusCodePages(); // an error response with no body gets a body
@@ -42,5 +51,6 @@ if (app.Environment.IsDevelopment())
 CompanyEndpoints.Map(app);
 ImportEndpoints.Map(app);
 PersonEndpoints.Map(app);
+AuthEndpoints.Map(app);
 
 app.Run();
