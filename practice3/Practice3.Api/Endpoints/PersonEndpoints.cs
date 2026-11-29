@@ -1,5 +1,6 @@
 using Microsoft.AspNetCore.Http.HttpResults;
 using Microsoft.EntityFrameworkCore;
+using Practice3.Api.Auth;
 using Practice3.Api.Contracts;
 using Practice3.Api.Data;
 
@@ -9,7 +10,7 @@ public static class PersonEndpoints
 {
     public static void Map(WebApplication app)
     {
-        var group = app.MapGroup("/api/persons");
+        var group = app.MapGroup("/api/persons").RequireAuthorization(Scopes.Read);
 
         group.MapGet("/", Search);
     }

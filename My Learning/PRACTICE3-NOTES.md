@@ -20,7 +20,7 @@ earlier rounds are in [PRACTICE2-NOTES.md](PRACTICE2-NOTES.md).
 | 7b | The roles import: one Brreg call per company, a few at a time; find-or-create persons | ✅ |
 | 7c | `GET /api/companies/{orgnr}/roles` and a person search with their companies | ✅ |
 | 8a | `users` table, `JwtOptions` validated at startup, `TokenService`, `POST /api/auth/login` | ✅ |
-| 8b | JWT validation, scope policies on the route groups, a fallback policy, 401 vs 403 | ⏳ |
+| 8b | JWT validation, scope policies on the route groups, a fallback policy, 401 vs 403 | ✅ |
 | 9 | Correlation id middleware and structured logs, carried into the worker | ⏳ |
 | 10 | Integration tests: `WebApplicationFactory`, Testcontainers, a fake Brreg | ⏳ |
 | 11 | **RabbitMQ**: publisher and consumer behind `IImportQueue`, the correlation id in the message headers | ⏳ |
@@ -883,3 +883,57 @@ private static async Task<Results<Ok<LoginResponse>, ProblemHttpResult>> Login(
 - `"LifeøtimeMinutes"` in appsettings.json. **Binding silently ignores an unknown key**, so it ran on the
   default 120 and nothing complained. Fixed. (A stricter option exists:
   `.Bind(section, o => o.ErrorOnUnknownConfiguration = true)`.)
+
+## Step 8b: the API checks the token
+
+**Spotlight: authentication vs authorisation, and secure by default.** **Authentication** = who are you?
+`UseAuthentication` reads the Bearer token and checks signature, issuer, audience and expiry; no valid
+token → **401**. **Authorisation** = may you? `UseAuthorization` checks the endpoint's policy; a valid
+token without the scope → **403**. In minimal APIs the policy goes on the **route group**
+(`MapGroup("/api/imports").RequireAuthorization(Scopes.Import)`), so no route in it can be forgotten; an
+endpoint's `AllowAnonymous()` beats its group's policy. **The fallback policy** covers every endpoint that
+names no policy: it requires a login, so a forgotten endpoint is closed, not open. Interview line:
+"JwtBearer validates the token; scope policies on the route groups give 401 without a valid token and 403
+without the scope; a fallback makes every endpoint require a login unless it's marked anonymous."
+
+**New:** `Auth/Scopes.cs` (the two scope names as constants, also the policy names); in `Program.cs`
+`AddAuthentication().AddJwtBearer()` + `JwtBearerOptions` from 8a's `JwtOptions`, `AddAuthorizationBuilder()`
+with the fallback and a policy per scope, `UseAuthentication()` + `UseAuthorization()` after
+`UseStatusCodePages()`, `MapOpenApi().AllowAnonymous()`.
+
+| Group | Policy |
+|---|---|
+| `/api/companies` | `companies.read`; `GET /{orgnr}` `AllowAnonymous()` (the company page is public) |
+| `/api/persons` | `companies.read` |
+| `/api/imports` | `companies.import` |
+| `/api/auth` | `AllowAnonymous()`: you can't need a token to get a token |
+
+### Why it's built this way
+- **`Configure<IOptions<JwtOptions>>`:** the bearer options get 8a's validated settings when they're
+  built, late, so step 10's tests can swap in their own key. The same key signs and checks (HMAC).
+- **`MapInboundClaims = false`:** keeps `sub`, `name`, `scope` instead of .NET's long claim URIs.
+- **`UseStatusCodePages` first:** the empty 401/403 from auth get a ProblemDetails body.
+- **The fallback is not a scope check.** It only requires *a* login; each group still names its scope.
+
+### Checked
+On a scratch copy (scratch database, temporary users incl. one with **no scopes**, all dropped):
+
+| | none | no scope | reader | admin |
+|---|---|---|---|---|
+| `/api/companies?pageSize=1` | 401 | 403 | 200 | 200 |
+| `/api/companies/912855414` | 200 | 200 | 200 | 200 |
+| `/api/companies/912855414/roles` | 401 | 403 | 200 | 200 |
+| `/api/persons?name=ha` | 401 | 403 | 200 | 200 |
+| `/api/imports` | 401 | 403 | 403 | 200 |
+| `POST /api/imports` | 401 | | 403 | |
+| `/openapi/v1.json` | 200 | 200 | 200 | 200 |
+
+Login `{}` → 400 (still open); a changed token → 401 with `WWW-Authenticate: Bearer error="invalid_token"`;
+401/403 bodies are ProblemDetails. Build 0 errors, `dotnet format` clean, 10 tests pass.
+
+### Mistakes
+- **`.RequireAuthorization(Scopes.Read)` missing on the companies group.** The no-token / reader / admin
+  table still looked right, because the fallback gave 401 without a token. Only a user with **no scopes**
+  showed it: 200 on the company search and roles. That's the fallback's limit: it catches anonymous
+  callers, not a missing scope. Added (plus the `using`).
+- Tidied: two double blank lines in `Program.cs`, comments on the two `Use…` lines.

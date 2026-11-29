@@ -1,5 +1,6 @@
 using Microsoft.AspNetCore.Http.HttpResults;
 using Microsoft.EntityFrameworkCore;
+using Practice3.Api.Auth;
 using Practice3.Api.Contracts;
 using Practice3.Api.Data;
 using Practice3.Api.Import;
@@ -10,7 +11,7 @@ public static class ImportEndpoints
 {
     public static void Map(WebApplication app)
     {
-        var group = app.MapGroup("/api/imports");
+        var group = app.MapGroup("/api/imports").RequireAuthorization(Scopes.Import);
 
         group.MapPost("/", Start).ProducesProblem(StatusCodes.Status409Conflict);
         group.MapGet("/{id:long}", GetById);

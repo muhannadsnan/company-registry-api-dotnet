@@ -1,5 +1,6 @@
 using Microsoft.AspNetCore.Http.HttpResults;
 using Microsoft.EntityFrameworkCore;
+using Practice3.Api.Auth;
 using Practice3.Api.Contracts;
 using Practice3.Api.Data;
 using Practice3.Api.Domain;
@@ -10,10 +11,11 @@ public static class CompanyEndpoints
 {
     public static void Map(WebApplication app)
     {
-        var group = app.MapGroup("/api/companies");
+        var group = app.MapGroup("/api/companies").RequireAuthorization(Scopes.Read);
 
         group.MapGet("/", Search);
         group.MapGet("/{orgnr}", GetByOrgnr)
+            .AllowAnonymous() // company page is public, its roles are not
             .ProducesProblem(StatusCodes.Status400BadRequest);
         group.MapGet("/{orgnr}/roles", GetRoles)
             .ProducesProblem(StatusCodes.Status400BadRequest);

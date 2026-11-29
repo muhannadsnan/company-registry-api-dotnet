@@ -11,7 +11,7 @@ public static class AuthEndpoints
 {
     public static void Map(WebApplication app)
     {
-        var group = app.MapGroup("/api/auth");
+        var group = app.MapGroup("/api/auth").AllowAnonymous(); // you can't need a token to get a token
 
         group.MapPost("/login", Login);
     }

@@ -1,5 +1,9 @@
+using Microsoft.AspNetCore.Authentication.JwtBearer;
+using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Identity;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.Options;
+using Microsoft.IdentityModel.Tokens;
 using Practice3.Api.Auth;
 using Practice3.Api.Brreg;
 using Practice3.Api.Data;
@@ -38,14 +42,36 @@ builder.Services.AddOptions<JwtOptions>()
 builder.Services.AddSingleton<TokenService>();
 builder.Services.AddSingleton<IPasswordHasher<User>, PasswordHasher<User>>();
 
+// AUTHENTICATION: read "Authorization: Bearer <token>" and check the signature, issuer, audience and expiry.
+builder.Services.AddAuthentication().AddJwtBearer();
+builder.Services.AddOptions<JwtBearerOptions>(JwtBearerDefaults.AuthenticationScheme)
+    .Configure<IOptions<JwtOptions>>((bearer, jwt) =>
+    {
+        bearer.MapInboundClaims = false; // keep "sub", "name", "scope" as they are
+        bearer.TokenValidationParameters = new TokenValidationParameters
+        {
+            ValidIssuer = jwt.Value.Issuer,
+            ValidAudience = jwt.Value.Audience,
+            IssuerSigningKey = TokenService.CreateSigningKey(jwt.Value)
+        };
+    });
+
+// AUTHORISATION: a policy per scope, and a fallback for every endpoint that names no policy.
+builder.Services.AddAuthorizationBuilder()
+    .SetFallbackPolicy(new AuthorizationPolicyBuilder().RequireAuthenticatedUser().Build())
+    .AddPolicy(Scopes.Read, policy => policy.RequireClaim("scope", Scopes.Read))
+    .AddPolicy(Scopes.Import, policy => policy.RequireClaim("scope", Scopes.Import));
+
 var app = builder.Build();
 
 app.UseStatusCodePages(); // an error response with no body gets a body
+app.UseAuthentication(); // who are you? (sets the user from the token)
+app.UseAuthorization(); // may you? (checks the endpoint's policy)
 
 // Configure the HTTP request pipeline.
 if (app.Environment.IsDevelopment())
 {
-    app.MapOpenApi();
+    app.MapOpenApi().AllowAnonymous(); // the fallback would give the document a 401 too
 }
 
 CompanyEndpoints.Map(app);
