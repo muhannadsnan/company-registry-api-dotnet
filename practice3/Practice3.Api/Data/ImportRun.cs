@@ -29,4 +29,7 @@ public class ImportRun
     public string? Error { get; set; }
 
     public int RolesSaved { get; set; }
+
+    // The W3C traceparent of the POST that queued the run: the worker continues that trace.
+    public string? TraceParent { get; set; }
 }

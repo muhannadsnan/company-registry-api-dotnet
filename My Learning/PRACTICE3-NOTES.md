@@ -2,7 +2,7 @@
 
 The third rebuild, in `practice3/`. New in this round: **minimal APIs** instead of controllers, a
 **`persons` table** derived from the roles, the queue behind an **`IImportQueue` interface** from the start,
-then **RabbitMQ** (retries, a dead-letter queue, the correlation id in the message) and **SQL Server** as a
+then **RabbitMQ** (retries, a dead-letter queue, the W3C `traceparent` in the message) and **SQL Server** as a
 second database provider. Each step has a short spotlight (the one concept, said the interview way), the
 code and a check list. The concepts are in [DOTNET-CONCEPTS.md](DOTNET-CONCEPTS.md) ("concept N"); the
 earlier rounds are in [PRACTICE2-NOTES.md](PRACTICE2-NOTES.md).
@@ -21,9 +21,10 @@ earlier rounds are in [PRACTICE2-NOTES.md](PRACTICE2-NOTES.md).
 | 7c | `GET /api/companies/{orgnr}/roles` and a person search with their companies | ✅ |
 | 8a | `users` table, `JwtOptions` validated at startup, `TokenService`, `POST /api/auth/login` | ✅ |
 | 8b | JWT validation, scope policies on the route groups, a fallback policy, 401 vs 403 | ✅ |
-| 9 | Correlation id middleware and structured logs, carried into the worker | ⏳ |
+| 9a | The built-in W3C trace id in a response header and every log line; one log line per request | ✅ |
+| 9b | The import run stores the request's `traceparent`; the worker continues the same trace | ✅ |
 | 10 | Integration tests: `WebApplicationFactory`, Testcontainers, a fake Brreg | ⏳ |
-| 11 | **RabbitMQ**: publisher and consumer behind `IImportQueue`, the correlation id in the message headers | ⏳ |
+| 11 | **RabbitMQ**: publisher and consumer behind `IImportQueue`, the W3C `traceparent` in the message headers | ⏳ |
 | 12 | **RabbitMQ**: retries, a dead-letter queue, an idempotent consumer, a Testcontainers RabbitMQ test | ⏳ |
 | 13 | **SQL Server** as a second EF provider: a config switch, migrations per provider, tests on both | ⏳ |
 | 14 | (optional) Quality gates: husky + lint-staged, CI as a required check | ⏳ |
@@ -937,3 +938,115 @@ Login `{}` → 400 (still open); a changed token → 401 with `WWW-Authenticate:
   showed it: 200 on the company search and roles. That's the fallback's limit: it catches anonymous
   callers, not a missing scope. Added (plus the `using`).
 - Tidied: two double blank lines in `Program.cs`, comments on the two `Use…` lines.
+
+## Step 9a: one trace id per request, in the header and the logs
+
+**Spotlight: W3C trace context, and log scopes.** ASP.NET already starts an **Activity** per request with
+a **trace id** (the `traceId` in a ProblemDetails body). If the caller sends a `traceparent` header
+(`00-<trace id>-<span id>-01`), ASP.NET **continues** that trace instead of starting a new one: the W3C
+standard behind OpenTelemetry and Azure Application Insights. The logger puts `TraceId` in each line's
+**scope**; `IncludeScopes` shows it, so every line of a request, the EF SQL too, carries the id. In
+production the logs are **JSON**, so `TraceId`, `Path`, `StatusCode` are fields a log tool can filter on:
+that's "structured logs". Interview line: "I don't invent a correlation id; I use the W3C trace id
+ASP.NET already creates, return it in a header and log it as a field; a caller's `traceparent` is continued."
+
+```csharp
+builder.Services.AddHttpLogging(options =>
+{
+    options.LoggingFields = HttpLoggingFields.RequestMethod | HttpLoggingFields.RequestPath
+        | HttpLoggingFields.ResponseStatusCode | HttpLoggingFields.Duration;
+    options.CombineLogs = true;   // request + response = one entry
+});
+...
+var app = builder.Build();
+app.Use(async (context, next) =>   // inline middleware, first, so 401s get the header too
+{
+    context.Response.Headers["X-Trace-Id"] = Activity.Current?.TraceId.ToString();
+    await next();
+});
+app.UseHttpLogging();
+```
+`appsettings.json`: `"Microsoft.AspNetCore.HttpLogging": "Information"`, and `Console` with
+`"FormatterName": "json"` + `IncludeScopes`; `appsettings.Development.json`: `"simple"` + `IncludeScopes`.
+
+### Why it's built this way
+- **"The most specific category wins":** a log category is a dotted name, usually the class
+  (`Microsoft.AspNetCore.HttpLogging.HttpLoggingMiddleware`). The rule with the **longest matching
+  prefix** sets its minimum level: `Microsoft.AspNetCore.HttpLogging` beats `Microsoft.AspNetCore`.
+  "Specific" is about the name, not the level: the longer rule wins whether it allows more (Information)
+  or less (Error). Like nginx's longest `location` prefix.
+- **No query string in the request line:** `?name=hansen` is a person search. EF logs parameters as `?`
+  too (sensitive data logging is off), so the name never reaches the logs.
+- **The header middleware first:** before `UseStatusCodePages` and auth, so every response gets it.
+- **Outgoing calls:** `HttpClient` sends `traceparent` on its own when an Activity is running, so the
+  trace can continue at the next service.
+
+### Checked
+- Build 0 errors, `dotnet format` clean, 10 tests pass.
+- Your app: `X-Trace-Id` on every response; a sent `traceparent` with `0af7…319c` came back as
+  `X-Trace-Id: 0af7651916cd43dd8448eb211c80319c`; a 401's header matches the middle of its `traceId`.
+- Scratch copy: the SQL line and the request line both show `TraceId:0af7…`, `ParentId:b7ad6b7169203331`;
+  the person search logs `Path: /api/persons`, and "hansen" appears nowhere in the log.
+- Production mode: one JSON object per line, with `State.StatusCode` and `Scopes[0].TraceId`.
+
+### Mistakes
+None. Added the missing comment above `AddHttpLogging` and fixed the JSON indentation (8 → 6 spaces).
+
+## Step 9b: the worker continues the request's trace
+
+**Spotlight: a trace across a queue.** The POST's Activity **ends with the 202**; the worker runs later on
+another thread, where `Activity.Current` is empty. So the request **saves its `traceparent`** on the
+import run, and the worker starts a **child Activity** from it: same trace id, a new span id, `ParentId` =
+the POST's span. Every worker line (the importers, the SQL, the Brreg `HttpClient` calls) then carries the
+POST's trace id. Step 11 does the same with a RabbitMQ message header instead of a column. Interview line:
+"The trace id survives the queue: the request stores its traceparent with the job, and the worker starts a
+child activity from it, so one trace id finds the request and the whole background run."
+
+```csharp
+// ImportEndpoints.Start
+var run = new ImportRun
+{
+    Status = ImportStatus.Queued,
+    QueuedAt = DateTimeOffset.UtcNow,
+    TraceParent = Activity.Current?.Id, // the whole "00-<trace>-<span>-01" string
+};
+
+// ImportWorker, right after `if (run is null) continue;`
+using var activity = new Activity("ImportRun");
+if (run.TraceParent is not null)
+    activity.SetParentId(run.TraceParent);
+activity.Start();
+```
+`ImportRun.TraceParent` (`HasMaxLength(55)`), migration `ImportRunTraceParent`, and `ImportRunDto.TraceId`
+= `r.TraceParent?.Split('-')[1]`, the part to search the logs for.
+
+### Why it's built this way
+- **Trace id = the correlation id.** The trace id is the same for the whole flow; the span id says which
+  piece (the request, the worker run). You search the logs by the trace id only. The old pattern, a
+  hand-made `X-Correlation-Id` GUID with its own middleware and log scope, is what .NET now does built in.
+  The only hand-made part is the bridge across the queue: no framework can see into it.
+- **An Activity** is one unit of work in a trace (a "span"): trace id, span id, parent id, start and end.
+  Not a thread: it lives in an `AsyncLocal`, so it follows the `await` chain and every log line in that
+  work picks it up.
+- **`new Activity` vs `ActivitySource`:** with OpenTelemetry you'd create activities from an
+  `ActivitySource`, which only makes one when a listener is installed. `new Activity(...).Start()` always
+  works, so the logs get the id without any package.
+- **`using var`** stops the Activity at the end of the loop pass, so the next run starts clean.
+- **Store the whole `traceparent`**, not just the trace id: the parent span id is what makes the worker a
+  child of the POST.
+
+### Checked
+- Build 0 errors, `dotnet format` clean, 10 tests pass; the migration adds `trace_parent varchar(55)`.
+- Your app: a POST with `traceparent: 00-4bf92f…4736-00f067aa0ba902b7-01` → 202 with
+  `"traceId": "4bf92f3577b34da6a3ce929d0e0e4736"`; run 7 stored
+  `00-4bf92f…4736-a4cf9dd7bbf16631-01` (the POST's own span) and finished Succeeded, 7194 read,
+  26413 roles. `GET /api/imports/7` shows the trace id; run 6 (older) shows `null`.
+- Scratch copy (same code, a real import): every worker line, "Import run 1 started", the pages, the
+  roles, the Brreg `HTTP GET` lines, "finished: Succeeded", showed `TraceId:4bf92f…`, with `ParentId` =
+  the stored span id; no worker line without it.
+
+### Mistakes
+None in the code. The first POST gave a 500 `BadImageFormatException`: `dotnet watch` hot-reloaded a new
+entity property and a changed object initializer into the running app, and the patch was broken. A
+restart (Ctrl+R) fixed it. Lesson: after an entity or migration change, restart; EF builds its model once
+at startup anyway.

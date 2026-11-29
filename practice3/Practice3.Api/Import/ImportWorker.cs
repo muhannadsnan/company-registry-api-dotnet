@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using Microsoft.EntityFrameworkCore;
 using Practice3.Api.Data;
 
@@ -23,6 +24,13 @@ public class ImportWorker(
             var run = await db.ImportRuns.FindAsync([runId], stoppingToken);
             if (run is null)
                 continue;
+
+            // Continue the trace of the POST that queued this run. The request's Activity ended with
+            // the 202; this one is its child, so every log line of the run carries the same trace id.
+            using var activity = new Activity("ImportRun");
+            if (run.TraceParent is not null)
+                activity.SetParentId(run.TraceParent);
+            activity.Start();
 
             run.Status = ImportStatus.Running;
             run.StartedAt = DateTimeOffset.UtcNow;

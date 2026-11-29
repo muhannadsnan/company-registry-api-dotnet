@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using Microsoft.AspNetCore.Http.HttpResults;
 using Microsoft.EntityFrameworkCore;
 using Practice3.Api.Auth;
@@ -27,7 +28,12 @@ public static class ImportEndpoints
             return TypedResults.Problem(statusCode: StatusCodes.Status409Conflict,
                 title: "An import is already queued or running");
 
-        var run = new ImportRun { Status = ImportStatus.Queued, QueuedAt = DateTimeOffset.UtcNow };
+        var run = new ImportRun
+        {
+            Status = ImportStatus.Queued,
+            QueuedAt = DateTimeOffset.UtcNow,
+            TraceParent = Activity.Current?.Id, // this request's traceparent, for the worker
+        };
         db.ImportRuns.Add(run);
         await db.SaveChangesAsync(ct);
         await queue.EnqueueAsync(run.Id, ct);

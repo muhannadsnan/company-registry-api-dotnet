@@ -1,5 +1,7 @@
+using System.Diagnostics;
 using Microsoft.AspNetCore.Authentication.JwtBearer;
 using Microsoft.AspNetCore.Authorization;
+using Microsoft.AspNetCore.HttpLogging;
 using Microsoft.AspNetCore.Identity;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Options;
@@ -15,6 +17,15 @@ var builder = WebApplication.CreateBuilder(args);
 builder.Services.AddOpenApi();
 builder.Services.AddProblemDetails(); // the standard JSON error format (RFC 9110)
 builder.Services.AddValidation(); // [Range] etc. on minimal API parameters → automatic 400
+
+// One log line per request: method, path, status, duration. No query string: it can hold a person's name.
+builder.Services.AddHttpLogging(options =>
+{
+    options.LoggingFields = HttpLoggingFields.RequestMethod | HttpLoggingFields.RequestPath
+        | HttpLoggingFields.ResponseStatusCode | HttpLoggingFields.Duration;
+    options.CombineLogs = true;
+});
+
 builder.Services.AddDbContext<AppDbContext>(options =>
     options.UseNpgsql(builder.Configuration.GetConnectionString("Practice3"))
         .UseSnakeCaseNamingConvention());
@@ -63,6 +74,15 @@ builder.Services.AddAuthorizationBuilder()
     .AddPolicy(Scopes.Import, policy => policy.RequireClaim("scope", Scopes.Import));
 
 var app = builder.Build();
+
+// ASP.NET starts an Activity per request with a W3C trace id: the caller's (from a `traceparent`
+// header) or a new one. Return it, so a caller can quote it, and it's the id in our log lines.
+app.Use(async (context, next) =>
+{
+    context.Response.Headers["X-Trace-Id"] = Activity.Current?.TraceId.ToString();
+    await next();
+});
+app.UseHttpLogging();
 
 app.UseStatusCodePages(); // an error response with no body gets a body
 app.UseAuthentication(); // who are you? (sets the user from the token)
