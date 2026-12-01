@@ -23,7 +23,9 @@ earlier rounds are in [PRACTICE2-NOTES.md](PRACTICE2-NOTES.md).
 | 8b | JWT validation, scope policies on the route groups, a fallback policy, 401 vs 403 | ✅ |
 | 9a | The built-in W3C trace id in a response header and every log line; one log line per request | ✅ |
 | 9b | The import run stores the request's `traceparent`; the worker continues the same trace | ✅ |
-| 10 | Integration tests: `WebApplicationFactory`, Testcontainers, a fake Brreg | ⏳ |
+| 10a | Integration tests: `WebApplicationFactory` runs the API in memory on a Testcontainers Postgres | ✅ |
+| 10b | A fake Brreg (`HttpMessageHandler`), so an import runs in a test without the network | ✅ |
+| 10c | Auth tests (401 vs 403) and an import from POST to `Succeeded` | ✅ |
 | 11 | **RabbitMQ**: publisher and consumer behind `IImportQueue`, the W3C `traceparent` in the message headers | ⏳ |
 | 12 | **RabbitMQ**: retries, a dead-letter queue, an idempotent consumer, a Testcontainers RabbitMQ test | ⏳ |
 | 13 | **SQL Server** as a second EF provider: a config switch, migrations per provider, tests on both | ⏳ |
@@ -1050,3 +1052,185 @@ None in the code. The first POST gave a 500 `BadImageFormatException`: `dotnet w
 entity property and a changed object initializer into the running app, and the patch was broken. A
 restart (Ctrl+R) fixed it. Lesson: after an entity or migration change, restart; EF builds its model once
 at startup anyway.
+
+## Step 10a: the API in memory on a throwaway Postgres
+
+**Spotlight: integration tests with `WebApplicationFactory` and Testcontainers.**
+`WebApplicationFactory<Program>` boots the **real `Program.cs`** in the test process: the same DI,
+middleware, auth and endpoints, with an `HttpClient` that calls it in memory (no port). **Testcontainers**
+starts a real Postgres 17 in Docker for the run and removes it afterwards, so `ILike`, the constraints and
+the migrations are tested on the real database. EF's in-memory provider isn't Postgres and would hide
+those bugs. Like Laravel feature tests (`$this->get(...)`), but on a fresh real database. Interview line:
+"My integration tests boot the real app with WebApplicationFactory and run it on a real Postgres from
+Testcontainers, so the tests cover the same SQL and migrations as production."
+
+```csharp
+public class ApiFactory : WebApplicationFactory<Program>, IAsyncLifetime
+{
+    private readonly PostgreSqlContainer _postgres = new PostgreSqlBuilder("postgres:17-alpine").Build();
+
+    protected override void ConfigureWebHost(IWebHostBuilder builder)
+    {
+        builder.UseEnvironment("Testing");
+        builder.UseSetting("ConnectionStrings:Practice3", _postgres.GetConnectionString());
+        builder.UseSetting("Jwt:SigningKey", "a-test-only-signing-key-of-32-chars-plus");
+    }
+
+    public async Task InitializeAsync()   // start the container, migrate, before the app starts
+    {
+        await _postgres.StartAsync();
+        var options = new DbContextOptionsBuilder<AppDbContext>()
+            .UseNpgsql(_postgres.GetConnectionString()).UseSnakeCaseNamingConvention().Options;
+        await using var db = new AppDbContext(options);
+        await db.Database.MigrateAsync();
+    }
+
+    public new async Task DisposeAsync() { await base.DisposeAsync(); await _postgres.DisposeAsync(); }
+}
+
+[CollectionDefinition(Name)]
+public class ApiCollection : ICollectionFixture<ApiFactory> { public const string Name = "api"; }
+```
+`CompanyApiTests` (`[Collection(ApiCollection.Name)]`): an unknown company is 404 with `X-Trace-Id`; a
+company saved through a scope's `AppDbContext` comes back from `GET /api/companies/{orgnr}`; a search
+without a token is 401. Packages: Mvc.Testing 10.0.15, Testcontainers.PostgreSql 4.16.0.
+
+### Why it's built this way
+- **Migrate before the host starts:** the worker's first job (`MarkUnfinishedRunsAbandonedAsync`) queries
+  `import_runs`. Production works the same way: migrations run before the app.
+- **`UseEnvironment("Testing")`:** "Development" would load your local connection string and your
+  user-secrets key; a test must never touch your `practice3` database.
+- **`UseSetting` works with minimal hosting:** the connection string and the Jwt options are read lazily
+  (in the `AddDbContext` lambda and the options binding), after the factory's settings are in.
+- **A collection fixture:** one factory, so one container, shared by every API test class (10c adds more).
+  So each test uses its own orgnr: the database is shared within a run.
+- **`new DisposeAsync`:** `WebApplicationFactory` has `ValueTask DisposeAsync()`; xUnit 2's `IAsyncLifetime`
+  wants `Task`. `new` hides the base one and calls it.
+- **No `public partial class Program {}`:** .NET 10 makes the top-level `Program` visible to tests.
+
+### Checked
+- `dotnet format` clean; 13 tests pass (10 old, 3 new), about 4 s warm, 15 s on the first run.
+- The postgres and ryuk containers are gone after the run; your `practice3` DB has no test row.
+
+### Mistakes
+None in the code. `dotnet test` in `Practice3.Api` only builds: that project has no tests. Run it from
+`practice3/` (the solution) or `Practice3.Tests/`.
+
+## Step 10b: a fake Brreg
+
+**Spotlight: fake the HTTP edge, not the class.** An `HttpClient` is a pipeline of
+**`HttpMessageHandler`s**: `BrregClient` → the resilience handler → the *primary* handler that opens the
+socket. The test swaps **only the primary handler** for `FakeBrregHandler`, which returns fixed JSON. The
+URLs `BrregClient` builds, the JSON mapping, the retries, the importers and the SQL all stay real. PHP:
+Guzzle's `MockHandler` in a `HandlerStack`. An `IBrregClient` mock would skip the URL and JSON code, the
+parts most likely to break. `ConfigureTestServices` runs **after** `Program.cs`, so it can change what the
+app registered. Interview line: "I fake the outside API at the HTTP handler level, so my own client code,
+the JSON mapping and the retry policy are still tested; only the network is replaced."
+
+```csharp
+// ApiFactory.ConfigureWebHost
+builder.ConfigureTestServices(services =>
+    services.AddHttpClient<BrregClient>().ConfigurePrimaryHttpMessageHandler(() => Brreg));
+
+// FakeBrregHandler : HttpMessageHandler
+protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken ct)
+{
+    var path = request.RequestUri!.AbsolutePath;
+    Requests.Enqueue(path);
+    var json = path switch
+    {
+        "/enhetsregisteret/api/enheter" => CompaniesPage,
+        "/enhetsregisteret/api/enheter/910000004/roller" => FjordRoles,
+        "/enhetsregisteret/api/enheter/910000012/roller" => KystRoles,
+        _ => null,
+    };
+    return Task.FromResult(json is null
+        ? new HttpResponseMessage(HttpStatusCode.NotFound)
+        : new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent(json, Encoding.UTF8, "application/json") });
+}
+```
+The JSON is in `"""…"""` raw string literals (C# 11, like PHP's nowdoc): two valid made-up companies and a
+broken orgnr; Kari Nordmann in both companies, a unit as auditor, a role with no holder.
+`ImportTests`: the company import reads 3 and rejects 1, and both companies are saved; the role import
+finds Kari once (`SingleAsync`) with DAGL and LEDE, and the auditor is a unit.
+
+### Why it's built this way
+- **Seeding the DB vs faking Brreg (practice2 vs here):** practice2's tests put rows **into the database**
+  (`db.Companies.Add(...)`), because they tested the **read** side: given these rows, does the endpoint
+  return the right JSON? Here the code under test is the **import**: it turns Brreg's JSON into rows. So
+  the input is Brreg's JSON, and the rows are what we check. Seeding the DB would skip the very code being
+  tested. Rule: fake what comes **into** the code under test. Both are used: `CompanyApiTests` seeds
+  the DB (a read test), `ImportTests` fakes Brreg (a write test).
+- **The tests call the importers directly**, from a scope, like the worker; 10c goes through the POST and
+  the worker.
+- **Assert the database, not only the counts:** the database is shared within a run, so the second test's
+  company import finds the companies already there (updated/unchanged, not inserted).
+- **`ConcurrentQueue`:** the role import makes five calls at the same time.
+- **An unknown path is a 404**, like Brreg for an unknown orgnr, so a test can never reach the network.
+
+### Checked
+- `dotnet format` clean; 15 tests pass (13 old, 2 new), 4 s.
+
+### Mistakes
+None in the code. Added a blank line after the `_postgres` field; renamed `ImportTest.cs` to
+`ImportTests.cs` to match the class.
+
+## Step 10c: auth tests and an import from POST to Succeeded
+
+**Spotlight: test through the real doors.** The tests don't fake a user or turn auth off: each saves a user
+with the scopes it needs and gets a token from the real `POST /api/auth/login`, so the hashing, the token,
+the JwtBearer check and the policies all run. **No token → 401** (authentication), **a token without the
+scope → 403** (authorisation). The import runs in the worker after the 202, so the test **polls the
+`Location`** like a real client until `Succeeded` or `Failed`, with a limit: not a fixed `Task.Delay(5000)`,
+which is slow when the import is fast and flaky when it's slow. Interview line: "The tests log in for real
+and check 401 versus 403 per scope, and the import test posts, polls the Location until the background run
+finishes, and checks the counts, so the queue, the worker and the fake Brreg are covered end to end."
+
+```csharp
+// ApiFactory: a client logged in as a new user with these scopes
+public async Task<HttpClient> CreateClientWithScopesAsync(string scopes)
+{
+    var username = $"test-{Guid.NewGuid():N}";
+    // save the user with IPasswordHasher<User> in a scope, then:
+    var client = CreateClient();
+    var login = await client.PostAsJsonAsync("/api/auth/login", new LoginRequest(username, password));
+    login.EnsureSuccessStatusCode();
+    var body = await login.Content.ReadFromJsonAsync<LoginResponse>();
+    client.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", body!.Token);
+    return client;
+}
+
+// AuthTests
+[Theory]
+[InlineData(null, HttpStatusCode.Unauthorized)]
+[InlineData("", HttpStatusCode.Forbidden)]
+[InlineData(Scopes.Read, HttpStatusCode.OK)]
+public async Task Person_search_needs_the_read_scope(string? scopes, HttpStatusCode expected) { ... }
+
+// ImportTests: POST, then poll response.Headers.Location every 200 ms, at most 10 s
+Assert.Equal("Succeeded", run!.Status);
+Assert.Equal(3, run.RolesSaved); // DAGL + REVI at FJORD, LEDE at KYST; BOBE skipped
+```
+Also: a reader's `POST /api/imports` is 403; an unknown user's login is 401.
+
+### Why it's built this way
+- **`[Collection(ApiCollection.Name)]`:** every class in the collection gets the **same** `ApiFactory`
+  instance (one app, one container), made before the first test and disposed after the last. Tests in one
+  collection also run **one at a time**, not in parallel: they share a database, and two imports at once
+  would get a 409.
+- **A new user per call (`Guid`):** the username index is unique and the database is shared.
+- **`PasswordHash = ""` first:** `required` needs a value, and `HashPassword` takes the user.
+- **`[InlineData(Scopes.Read, …)]`:** attribute arguments must be compile-time constants; `Scopes.Read` is a `const`.
+- **Why the import's 403 is a `[Fact]`, not a row in a Theory:** the person search is read-only, so every
+  row (401, 403, 200) is safe. The import's "allowed" row would start a real import in the worker: a
+  side effect that can 409 or race the end-to-end test. The refusing rows (no token, no scope, read only)
+  could be a Theory; the allowed case is the end-to-end test in `ImportTests`.
+- **`Status is "Succeeded" or "Failed"`:** a C# 9 pattern, like `in_array` in one expression.
+
+### Checked
+- Build 0 errors, `dotnet format` clean, 21 tests pass (15 old, 6 new), three runs in a row.
+
+### Mistakes
+`ApiFactory.cs` had `using Microsoft.AspNetCore.Identity.Data;` (likely an IDE auto-import): that namespace
+has its own `LoginRequest` (email + password), so `new LoginRequest(username, password)` became ambiguous.
+And `using System.Net.Http.Headers;` was missing for `AuthenticationHeaderValue`. Fixed both.
