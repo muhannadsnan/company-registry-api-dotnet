@@ -2,7 +2,7 @@
 
 The third rebuild, in `practice3/`. New in this round: **minimal APIs** instead of controllers, a
 **`persons` table** derived from the roles, the queue behind an **`IImportQueue` interface** from the start,
-then **RabbitMQ** (retries, a dead-letter queue, the W3C `traceparent` in the message) and **SQL Server** as a
+then **RabbitMQ** (an ack after the work, retries, a dead-letter queue) and **SQL Server** as a
 second database provider. Each step has a short spotlight (the one concept, said the interview way), the
 code and a check list. The concepts are in [DOTNET-CONCEPTS.md](DOTNET-CONCEPTS.md) ("concept N"); the
 earlier rounds are in [PRACTICE2-NOTES.md](PRACTICE2-NOTES.md).
@@ -26,7 +26,9 @@ earlier rounds are in [PRACTICE2-NOTES.md](PRACTICE2-NOTES.md).
 | 10a | Integration tests: `WebApplicationFactory` runs the API in memory on a Testcontainers Postgres | ✅ |
 | 10b | A fake Brreg (`HttpMessageHandler`), so an import runs in a test without the network | ✅ |
 | 10c | Auth tests (401 vs 403) and an import from POST to `Succeeded` | ✅ |
-| 11 | **RabbitMQ**: publisher and consumer behind `IImportQueue`, the W3C `traceparent` in the message headers | ⏳ |
+| 11a | `ImportRunProcessor`: one run, start to finish, called by any queue's consumer | ✅ |
+| 11b | **RabbitMQ** publisher behind `IImportQueue`: one connection per app, a durable queue, a config switch | ⏳ |
+| 11c | **RabbitMQ** consumer: manual ack after the work, prefetch 1, no Abandoned marking (the queue survives a restart) | ⏳ |
 | 12 | **RabbitMQ**: retries, a dead-letter queue, an idempotent consumer, a Testcontainers RabbitMQ test | ⏳ |
 | 13 | **SQL Server** as a second EF provider: a config switch, migrations per provider, tests on both | ⏳ |
 | 14 | (optional) Quality gates: husky + lint-staged, CI as a required check | ⏳ |
@@ -1234,3 +1236,51 @@ Also: a reader's `POST /api/imports` is 403; an unknown user's login is 401.
 `ApiFactory.cs` had `using Microsoft.AspNetCore.Identity.Data;` (likely an IDE auto-import): that namespace
 has its own `LoginRequest` (email + password), so `new LoginRequest(username, password)` became ambiguous.
 And `using System.Net.Http.Headers;` was missing for `AuthenticationHeaderValue`. Fixed both.
+
+## Step 11a: `ImportRunProcessor`
+
+**Spotlight: separate how a job arrives from what the job does.** `ImportWorker` did two things: receive ids
+from the in-memory channel, and run the import. RabbitMQ is a second way for ids to arrive; a second copy
+of "run the import" would drift (the main project's `RabbitMqImportConsumer` has its own logic). So the
+work moves into a scoped **`ImportRunProcessor`**, and each queue's consumer is a thin loop: take an id,
+make a scope, call `ProcessAsync`. PHP: a queue worker's `handle()` calling one `ImportService->run($id)`,
+whether the job came from Redis or the database. Interview line: "The consumer only receives; one scoped
+processor does the work, so switching the transport from in-memory to RabbitMQ doesn't touch the import
+logic."
+
+```csharp
+// ImportWorker: the consumer (watcher)
+await foreach (var runId in queue.ReadAllAsync(stoppingToken))
+{
+    await using var scope = scopeFactory.CreateAsyncScope();
+    await scope.ServiceProvider.GetRequiredService<ImportRunProcessor>().ProcessAsync(runId, stoppingToken);
+}
+
+// ImportRunProcessor: the doer, scoped (its own DbContext per run)
+public class ImportRunProcessor(AppDbContext db, CompanyImporter importer, RoleImporter roleImporter,
+    ILogger<ImportRunProcessor> logger)
+{
+    public async Task ProcessAsync(long runId, CancellationToken ct) { /* the old loop body: trace, Running, import, result */ }
+}
+```
+`Program.cs`: `builder.Services.AddScoped<ImportRunProcessor>();`
+
+### Why it's built this way
+- **The worker is a consumer (a dispatcher), not a router:** it always calls the same processor, and
+  decides only *when*. It also owns the scope per run, and the in-memory clean-up after a restart
+  (`MarkUnfinishedRunsAbandonedAsync`), which stays in the worker: only the in-memory queue loses its ids.
+- **Scoped processor, singleton worker:** the worker lives as long as the app and can't hold a DbContext;
+  the scope gives each run a fresh one.
+- **`activity.Start()`** starts the trace (9b), not the import; it moved with the body.
+- **Plan change:** no `traceparent` in the RabbitMQ message headers. The run row already stores it and the
+  processor continues the trace from it, for both queues. A header is the standard way when the consumer
+  is another service without your database (RabbitMQ.Client 7 adds it itself with OpenTelemetry).
+
+### Checked
+- Build 0 errors, `dotnet format` clean, 21 tests pass; the end-to-end import test now goes worker → processor.
+
+### Mistakes
+My guide showed the processor shortened with a `// … the try/catch, Attach, the counts …` placeholder, and
+it was pasted as-is: it compiled, but the run would stay `Running` and nothing would import. The 10c
+end-to-end test would have caught it (it waits for `Succeeded`). Copied in the full body; removed the
+leftover `using System.Diagnostics;` from the worker.

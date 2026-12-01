@@ -39,6 +39,7 @@ builder.Services.AddHttpClient<BrregClient>(http =>
 
 builder.Services.AddScoped<CompanyImporter>();
 builder.Services.AddScoped<RoleImporter>();
+builder.Services.AddScoped<ImportRunProcessor>();
 
 // One queue instance, reachable by two types: the endpoint writes through the interface,
 // the worker reads from the class.
