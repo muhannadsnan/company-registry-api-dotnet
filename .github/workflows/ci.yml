@@ -68,8 +68,10 @@ jobs:
       - name: Lint
         run: npm run lint
 
+      # Only the packages that ship to the browser (--omit=dev). Dev tools (eslint, vite) never reach a
+      # user; a fix for them is taken once it is two weeks old, so a brand-new release can't break CI.
       - name: Check for vulnerable packages
-        run: npm audit --audit-level=high
+        run: npm audit --omit=dev --audit-level=high
 
       # Type-checks with tsc, then builds the production bundle.
       - name: Build
