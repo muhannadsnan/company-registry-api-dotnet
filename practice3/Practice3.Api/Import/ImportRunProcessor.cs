@@ -4,7 +4,7 @@ using Practice3.Api.Data;
 namespace Practice3.Api.Import;
 
 // Runs one queued import from start to finish. Scoped: a new one (with its own DbContext) per run.
-// The in-memory worker calls it; the RabbitMQ consumer (step 11c) will call the same method.
+// Both consumers call it: the in-memory ImportWorker and the RabbitMqImportConsumer.
 public class ImportRunProcessor(
     AppDbContext db,
     CompanyImporter importer,

@@ -68,7 +68,7 @@ public sealed class RabbitMqImportConsumer(
             catch (Exception ex)
             {
                 // A message we can't process (a broken body, the database down): drop it rather than
-                // retry it forever. Step 12 sends these to a dead-letter queue instead.
+                // retry it forever. (In production, a dead-letter queue would keep it for someone to look at.)
                 logger.LogError(ex, "Could not process an import message; dropping it");
                 await channel.BasicNackAsync(message.DeliveryTag, multiple: false, requeue: false);
             }

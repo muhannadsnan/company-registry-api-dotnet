@@ -2,10 +2,12 @@
 
 The third rebuild, in `practice3/`. New in this round: **minimal APIs** instead of controllers, a
 **`persons` table** derived from the roles, the queue behind an **`IImportQueue` interface** from the start,
-then **RabbitMQ** (an ack after the work, retries, a dead-letter queue) and **SQL Server** as a
-second database provider. Each step has a short spotlight (the one concept, said the interview way), the
-code and a check list. The concepts are in [DOTNET-CONCEPTS.md](DOTNET-CONCEPTS.md) ("concept N"); the
-earlier rounds are in [PRACTICE2-NOTES.md](PRACTICE2-NOTES.md).
+then **RabbitMQ** (a consumer that acks after the work). Each step has a short spotlight (the one concept,
+said the interview way), the code and a check list. The concepts are in [DOTNET-CONCEPTS.md](DOTNET-CONCEPTS.md)
+("concept N"); the earlier rounds are in [PRACTICE2-NOTES.md](PRACTICE2-NOTES.md).
+
+**Finished on 2026-12-02, after step 11.** Steps 12–14 were skipped: more than a mid-level intro needs. Each
+skipped row says what to answer in an interview instead.
 
 | Step | What | Status |
 |---|---|---|
@@ -29,9 +31,9 @@ earlier rounds are in [PRACTICE2-NOTES.md](PRACTICE2-NOTES.md).
 | 11a | `ImportRunProcessor`: one run, start to finish, called by any queue's consumer | ✅ |
 | 11b | **RabbitMQ** publisher behind `IImportQueue`: one connection per app, a durable queue, a config switch | ✅ |
 | 11c | **RabbitMQ** consumer: manual ack after the work, prefetch 1, no Abandoned marking (the queue survives a restart) | ✅ |
-| 12 | **RabbitMQ**: retries, a dead-letter queue, an idempotent consumer, a Testcontainers RabbitMQ test | ⏳ |
-| 13 | **SQL Server** as a second EF provider: a config switch, migrations per provider, tests on both | ⏳ |
-| 14 | (optional) Quality gates: husky + lint-staged, CI as a required check | ⏳ |
+| 12 | RabbitMQ failure handling (retries, a dead-letter queue): **skipped**, more than a mid-level intro needs; what to say instead is in 11c, "Known gap" | ⏭️ |
+| 13 | SQL Server as a second EF provider: **skipped**. Interview line: "EF Core has a provider per database; I used Postgres. For SQL Server I'd swap the package and `UseNpgsql` for `UseSqlServer`, and generate new migrations, because they're written for one database." | ⏭️ |
+| 14 | Quality gates (git hooks with husky, CI as a required check): **skipped**. The main project's CI already builds and tests every push. Interview line: "CI builds and tests every push; as a required check, a red build can't be merged." | ⏭️ |
 
 ---
 
@@ -1395,7 +1397,7 @@ has finished; the ack is what deletes the message. If the app stops mid-run ther
 closes, RabbitMQ puts the message back (Ready), and on the next start delivers it again with
 `Redelivered = true`. So a run is never lost, but it can run **more than once**: that's **at-least-once
 delivery**, and why the work must be safe to repeat (the import upserts: run 10 found all 7180 companies
-unchanged; step 12 makes the consumer skip finished runs). **Prefetch 1:** RabbitMQ sends the next message
+unchanged, so a second run changes nothing). **Prefetch 1:** RabbitMQ sends the next message
 only after the ack, so one import runs at a time. PHP: php-amqplib's `basic_consume()` with `no_ack: false`
 and `$msg->ack()` as the callback's last line. Interview line: "Manual ack after the work and prefetch 1: a
 run cut short by a restart is delivered again, so delivery is at-least-once and the processing has to be
@@ -1430,7 +1432,7 @@ consumer.ReceivedAsync += async (_, message) =>
         await channel.BasicAckAsync(message.DeliveryTag, multiple: false);   // done: RabbitMQ deletes it
     }
     catch (OperationCanceledException) { }   // the app is stopping mid-run: no ack, so it's delivered again
-    catch (Exception ex)                      // a poison message: dropped (step 12: a dead-letter queue)
+    catch (Exception ex)                      // a poison message: logged and dropped
     {
         logger.LogError(ex, "Could not process an import message; dropping it");
         await channel.BasicNackAsync(message.DeliveryTag, multiple: false, requeue: false);
@@ -1452,9 +1454,14 @@ await Task.Delay(Timeout.Infinite, stoppingToken);   // keeps the channel open u
 - **No `Abandoned` marking** in RabbitMQ mode: the in-memory worker needs it because its channel forgets the
   ids on a restart; a RabbitMQ message survives, so the run is continued instead.
 - **Any other exception: nack with `requeue: false`.** Requeued, a message that always fails (a *poison
-  message*, e.g. a broken body) would loop forever. **Known gap, for step 12:** a dropped message's run
-  stays `Queued`/`Running` and blocks every new POST with 409. Step 12 retries first, then moves the
-  message to a dead-letter queue and marks the run `Failed`.
+  message*, e.g. a broken body) would loop forever. **Known gap (accepted for a demo):** if the database fails
+  during a run, its message is dropped and the run stays `Queued`/`Running`, so every new POST gets 409.
+  Fixed by hand: `update import_runs set status = 'Failed' where status in ('Queued', 'Running');`.
+  Production would add retries with backoff, then a **dead-letter queue** (a second queue that keeps a
+  failed message for someone to look at), and mark the run `Failed`. That was step 12, skipped: more than
+  a mid-level demo needs. Interview line: "A message can arrive twice, and my import is an upsert, so
+  that's harmless. In production I'd add retries and a dead-letter queue, so a failing message is kept
+  instead of dropped."
 - **The retry loop in `ExecuteAsync`:** since .NET 6, an exception that escapes a `BackgroundService` stops
   the whole app. The loop covers RabbitMQ being down at startup; a broker restart later is handled by the
   client's automatic recovery (11b), which also re-registers the consumer.
@@ -1474,7 +1481,7 @@ await Task.Delay(Timeout.Infinite, stoppingToken);   // keeps the channel open u
   26378 roles) → all 0. Its `startedAt` (16:24:55 UTC) is the second attempt's: the processor sets it on
   every attempt. The finished log line still has the POST's trace id (`912404…`). RabbitMQ's counters:
   2 published, 2 acked, 0 left. Build 0 errors, `dotnet format` clean, 21 tests pass (still on the
-  in-memory queue; step 12 adds a RabbitMQ test).
+  in-memory queue; the RabbitMQ path was checked by hand, above).
 
 ### Mistakes
 None.
