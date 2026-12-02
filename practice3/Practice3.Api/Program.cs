@@ -49,7 +49,7 @@ if (builder.Configuration.GetValue<string>("Queue:Provider") == "RabbitMq")
 {
     builder.Services.AddSingleton<RabbitMqConnection>();
     builder.Services.AddSingleton<IImportQueue, RabbitMqImportQueue>();
-    // The consumer comes in step 11c.
+    builder.Services.AddHostedService<RabbitMqImportConsumer>();
 }
 else
 {

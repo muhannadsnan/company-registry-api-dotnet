@@ -28,7 +28,7 @@ earlier rounds are in [PRACTICE2-NOTES.md](PRACTICE2-NOTES.md).
 | 10c | Auth tests (401 vs 403) and an import from POST to `Succeeded` | ✅ |
 | 11a | `ImportRunProcessor`: one run, start to finish, called by any queue's consumer | ✅ |
 | 11b | **RabbitMQ** publisher behind `IImportQueue`: one connection per app, a durable queue, a config switch | ✅ |
-| 11c | **RabbitMQ** consumer: manual ack after the work, prefetch 1, no Abandoned marking (the queue survives a restart) | ⏳ |
+| 11c | **RabbitMQ** consumer: manual ack after the work, prefetch 1, no Abandoned marking (the queue survives a restart) | ✅ |
 | 12 | **RabbitMQ**: retries, a dead-letter queue, an idempotent consumer, a Testcontainers RabbitMQ test | ⏳ |
 | 13 | **SQL Server** as a second EF provider: a config switch, migrations per provider, tests on both | ⏳ |
 | 14 | (optional) Quality gates: husky + lint-staged, CI as a required check | ⏳ |
@@ -1386,3 +1386,95 @@ CLIENT polls GET /api/imports/{id}:  Queued → Running → Succeeded
 
 ### Mistakes
 None. Run 9 is left waiting in the queue on purpose: the 11c consumer picks it up.
+
+## Step 11c: the RabbitMQ consumer
+
+**Spotlight: ack after the work, so a run is never lost (at-least-once delivery).** RabbitMQ **pushes** each
+message into the consumer's handler (`ReceivedAsync`), and the handler **acks** only after `ProcessAsync`
+has finished; the ack is what deletes the message. If the app stops mid-run there is no ack: the connection
+closes, RabbitMQ puts the message back (Ready), and on the next start delivers it again with
+`Redelivered = true`. So a run is never lost, but it can run **more than once**: that's **at-least-once
+delivery**, and why the work must be safe to repeat (the import upserts: run 10 found all 7180 companies
+unchanged; step 12 makes the consumer skip finished runs). **Prefetch 1:** RabbitMQ sends the next message
+only after the ack, so one import runs at a time. PHP: php-amqplib's `basic_consume()` with `no_ack: false`
+and `$msg->ack()` as the callback's last line. Interview line: "Manual ack after the work and prefetch 1: a
+run cut short by a restart is delivered again, so delivery is at-least-once and the processing has to be
+idempotent."
+
+```csharp
+// ExecuteAsync: RabbitMQ may be down at startup; retry instead of stopping the app
+while (!stoppingToken.IsCancellationRequested)
+{
+    try { await ConsumeAsync(stoppingToken); }
+    catch (Exception ex) when (ex is not OperationCanceledException)
+    {
+        logger.LogWarning("RabbitMQ is not reachable ({Reason}); retrying in 5 s", ex.Message);
+        await Task.Delay(TimeSpan.FromSeconds(5), stoppingToken);
+    }
+}
+
+// ConsumeAsync: a channel, the publisher's durable queue, prefetch 1, then the handler RabbitMQ calls
+await channel.BasicQosAsync(prefetchSize: 0, prefetchCount: 1, global: false, stoppingToken);
+var consumer = new AsyncEventingBasicConsumer(channel);
+consumer.ReceivedAsync += async (_, message) =>
+{
+    try
+    {
+        var runId = long.Parse(Encoding.UTF8.GetString(message.Body.Span));
+        if (message.Redelivered)
+            logger.LogWarning("Import run {RunId} delivered again: it didn't finish last time", runId);
+        await using (var scope = scopeFactory.CreateAsyncScope())
+        {
+            await scope.ServiceProvider.GetRequiredService<ImportRunProcessor>().ProcessAsync(runId, stoppingToken);
+        }
+        await channel.BasicAckAsync(message.DeliveryTag, multiple: false);   // done: RabbitMQ deletes it
+    }
+    catch (OperationCanceledException) { }   // the app is stopping mid-run: no ack, so it's delivered again
+    catch (Exception ex)                      // a poison message: dropped (step 12: a dead-letter queue)
+    {
+        logger.LogError(ex, "Could not process an import message; dropping it");
+        await channel.BasicNackAsync(message.DeliveryTag, multiple: false, requeue: false);
+    }
+};
+await channel.BasicConsumeAsync(queueName, autoAck: false, consumer, stoppingToken);
+await Task.Delay(Timeout.Infinite, stoppingToken);   // keeps the channel open until the app stops
+```
+`Program.cs`, in the `RabbitMq` branch: `builder.Services.AddHostedService<RabbitMqImportConsumer>();`
+
+### Why it's built this way
+- **`autoAck: false`:** with auto-ack, RabbitMQ deletes the message the moment it's sent, and a crash
+  mid-import loses the run.
+- **Prefetch 1:** without it, RabbitMQ pushes every waiting message into the app at once. The POST's 409
+  already allows one run at a time; prefetch 1 is the same rule on the consumer side.
+- **`OperationCanceledException`: neither ack nor nack.** Closing the channel returns an unacked message to
+  the queue by itself. Until it runs again, the run stays `Running` in the database, so a new POST gets 409
+  and no second run starts beside it.
+- **No `Abandoned` marking** in RabbitMQ mode: the in-memory worker needs it because its channel forgets the
+  ids on a restart; a RabbitMQ message survives, so the run is continued instead.
+- **Any other exception: nack with `requeue: false`.** Requeued, a message that always fails (a *poison
+  message*, e.g. a broken body) would loop forever. **Known gap, for step 12:** a dropped message's run
+  stays `Queued`/`Running` and blocks every new POST with 409. Step 12 retries first, then moves the
+  message to a dead-letter queue and marks the run `Failed`.
+- **The retry loop in `ExecuteAsync`:** since .NET 6, an exception that escapes a `BackgroundService` stops
+  the whole app. The loop covers RabbitMQ being down at startup; a broker restart later is handled by the
+  client's automatic recovery (11b), which also re-registers the consumer.
+- **`Redelivered` is only a hint** ("this may have run before"), not proof; idempotent processing is what
+  makes a second run harmless.
+- **One connection:** the consumer reuses the publisher's `RabbitMqConnection`, with its own channel.
+
+### Checked
+- Scratch copy with a throwaway RabbitMQ: RabbitMQ down at startup → the API still answers, the log shows
+  `RabbitMQ is not reachable (None of the specified endpoints were reachable); retrying in 5 s`, and about
+  6 s after RabbitMQ starts, `Waiting for import runs on RabbitMQ queue practice3-imports`. App stopped
+  mid-import → started again → `Import run 2 delivered again: it didn't finish last time` → `Succeeded`;
+  Ready 0, Unacked 0, Consumers 1.
+- Your app: run 9, waiting since 11b, was picked up as soon as the consumer started → `Succeeded` (7180
+  read, 26375 roles), with the trace id of its POST 1.5 h earlier. The restart test, run 10: 202, a second
+  POST 409; Ctrl+C mid-import → Ready 1; started again → Unacked 1, Ready 0 → `Succeeded` (7180 unchanged,
+  26378 roles) → all 0. Its `startedAt` (16:24:55 UTC) is the second attempt's: the processor sets it on
+  every attempt. The finished log line still has the POST's trace id (`912404…`). RabbitMQ's counters:
+  2 published, 2 acked, 0 left. Build 0 errors, `dotnet format` clean, 21 tests pass (still on the
+  in-memory queue; step 12 adds a RabbitMQ test).
+
+### Mistakes
+None.
