@@ -14,7 +14,9 @@ public static class ImportEndpoints
     {
         var group = app.MapGroup("/api/imports").RequireAuthorization(Scopes.Import);
 
-        group.MapPost("/", Start).ProducesProblem(StatusCodes.Status409Conflict);
+        group.MapPost("/", Start)
+            .ProducesProblem(StatusCodes.Status409Conflict)
+            .ProducesProblem(StatusCodes.Status503ServiceUnavailable);
         group.MapGet("/{id:long}", GetById);
         group.MapGet("/", List);
     }
@@ -36,7 +38,22 @@ public static class ImportEndpoints
         };
         db.ImportRuns.Add(run);
         await db.SaveChangesAsync(ct);
-        await queue.EnqueueAsync(run.Id, ct);
+
+        // Two writes, the database and the queue, with no transaction across them. If the queue is down,
+        // the run would stay Queued forever and every new POST would get a 409. So mark it Failed.
+        try
+        {
+            await queue.EnqueueAsync(run.Id, ct);
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            run.Status = ImportStatus.Failed;
+            run.Error = $"Could not queue the run: {ex.Message}";
+            run.FinishedAt = DateTimeOffset.UtcNow;
+            await db.SaveChangesAsync(CancellationToken.None);
+            return TypedResults.Problem(statusCode: StatusCodes.Status503ServiceUnavailable,
+                title: "The import queue is not available; try again later");
+        }
 
         return TypedResults.Accepted($"/api/imports/{run.Id}", ImportRunDto.From(run));
     }

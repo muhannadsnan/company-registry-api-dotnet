@@ -11,6 +11,7 @@ using Practice3.Api.Brreg;
 using Practice3.Api.Data;
 using Practice3.Api.Endpoints;
 using Practice3.Api.Import;
+using Practice3.Api.Import.RabbitMq;
 
 var builder = WebApplication.CreateBuilder(args);
 
@@ -41,11 +42,24 @@ builder.Services.AddScoped<CompanyImporter>();
 builder.Services.AddScoped<RoleImporter>();
 builder.Services.AddScoped<ImportRunProcessor>();
 
-// One queue instance, reachable by two types: the endpoint writes through the interface,
-// the worker reads from the class.
-builder.Services.AddSingleton<InMemoryImportQueue>();
-builder.Services.AddSingleton<IImportQueue>(sp => sp.GetRequiredService<InMemoryImportQueue>());
-builder.Services.AddHostedService<ImportWorker>();
+//===============================
+// The queue for run ids: in memory by default, RabbitMQ with Queue__Provider=RabbitMq.
+builder.Services.AddOptions<QueueOptions>().Bind(builder.Configuration.GetSection(QueueOptions.Section));
+if (builder.Configuration.GetValue<string>("Queue:Provider") == "RabbitMq")
+{
+    builder.Services.AddSingleton<RabbitMqConnection>();
+    builder.Services.AddSingleton<IImportQueue, RabbitMqImportQueue>();
+    // The consumer comes in step 11c.
+}
+else
+{
+    // One queue instance, reachable by two types: the endpoint writes through the interface,
+    // the worker reads from the class.
+    builder.Services.AddSingleton<InMemoryImportQueue>();
+    builder.Services.AddSingleton<IImportQueue>(sp => sp.GetRequiredService<InMemoryImportQueue>());
+    builder.Services.AddHostedService<ImportWorker>();
+}
+//===============================
 
 builder.Services.AddOptions<JwtOptions>()
     .Bind(builder.Configuration.GetSection(JwtOptions.Section))

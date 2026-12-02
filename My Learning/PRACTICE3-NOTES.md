@@ -27,7 +27,7 @@ earlier rounds are in [PRACTICE2-NOTES.md](PRACTICE2-NOTES.md).
 | 10b | A fake Brreg (`HttpMessageHandler`), so an import runs in a test without the network | ✅ |
 | 10c | Auth tests (401 vs 403) and an import from POST to `Succeeded` | ✅ |
 | 11a | `ImportRunProcessor`: one run, start to finish, called by any queue's consumer | ✅ |
-| 11b | **RabbitMQ** publisher behind `IImportQueue`: one connection per app, a durable queue, a config switch | ⏳ |
+| 11b | **RabbitMQ** publisher behind `IImportQueue`: one connection per app, a durable queue, a config switch | ✅ |
 | 11c | **RabbitMQ** consumer: manual ack after the work, prefetch 1, no Abandoned marking (the queue survives a restart) | ⏳ |
 | 12 | **RabbitMQ**: retries, a dead-letter queue, an idempotent consumer, a Testcontainers RabbitMQ test | ⏳ |
 | 13 | **SQL Server** as a second EF provider: a config switch, migrations per provider, tests on both | ⏳ |
@@ -1284,3 +1284,105 @@ My guide showed the processor shortened with a `// … the try/catch, Attach, th
 it was pasted as-is: it compiled, but the run would stay `Running` and nothing would import. The 10c
 end-to-end test would have caught it (it waits for `Succeeded`). Copied in the full body; removed the
 leftover `using System.Diagnostics;` from the worker.
+
+## Step 11b: the RabbitMQ publisher
+
+**Spotlight: one connection, a channel per publish, and the dual write.** A RabbitMQ **connection** is a TCP
+socket plus a handshake: slow to open, so the app keeps **one** (`RabbitMqConnection`, a singleton). A
+**channel** is a cheap lane inside it, opened per publish (the main project opened a connection per
+message). The queue is **durable** (survives a broker restart), the message **persistent** (written to
+disk), and **publisher confirms** make `BasicPublishAsync` wait until RabbitMQ has it, so the 202 is only
+sent once the job is safe. **The dual write:** the run is saved to the database, *then* published; no
+transaction spans both. If the publish fails, the run would stay `Queued` forever and block every POST with
+409, so it's marked `Failed` and the caller gets 503. The full fix is a **transactional outbox** (save the
+message in the same DB transaction; a loop publishes it). Interview line: "One long-lived connection with a
+channel per publish, a durable queue with persistent messages and publisher confirms; and because the
+database and the broker can't share a transaction, a failed publish marks the run Failed. The full fix
+would be an outbox."
+
+```csharp
+// RabbitMqConnection.GetAsync: one connection, opened on first use, an async lock around it
+if (_connection is not null) return _connection;
+await _lock.WaitAsync(ct);               // SemaphoreSlim(1, 1): `lock` can't contain an await
+try { _connection ??= await new ConnectionFactory { HostName = ..., Port = ... }.CreateConnectionAsync("practice3-api", ct); ... }
+finally { _lock.Release(); }
+
+// RabbitMqImportQueue.EnqueueAsync
+await using var channel = await connection.CreateChannelAsync(
+    new CreateChannelOptions(publisherConfirmationsEnabled: true, publisherConfirmationTrackingEnabled: true), ct);
+await channel.QueueDeclareAsync(queueName, durable: true, exclusive: false, autoDelete: false, cancellationToken: ct);
+await channel.BasicPublishAsync(exchange: "", routingKey: queueName, mandatory: false,
+    basicProperties: new BasicProperties { Persistent = true }, body: Encoding.UTF8.GetBytes(runId.ToString()), cancellationToken: ct);
+
+// Program.cs: the switch, decided before the app is built
+if (builder.Configuration.GetValue<string>("Queue:Provider") == "RabbitMq") { RabbitMqConnection + RabbitMqImportQueue }
+else { InMemoryImportQueue + ImportWorker }
+
+// ImportEndpoints.Start: a failed publish → Failed + 503
+try { await queue.EnqueueAsync(run.Id, ct); }
+catch (Exception ex) when (ex is not OperationCanceledException) { run.Status = Failed; ...; return 503; }
+```
+`QueueOptions` (`Provider`, `HostName`, `Port`, `QueueName` = `practice3-imports`); `appsettings.json` has
+`"Queue": { "Provider": "InMemory", ... }`; run with `Queue__Provider=RabbitMq dotnet watch`.
+
+### The whole import, from POST to done
+```
+CLIENT  POST /api/imports  (Bearer token)
+  │
+  ▼
+① MIDDLEWARE  X-Trace-Id → HTTP log → authentication (401) → authorisation (403)
+  │
+  ▼
+② ENDPOINT  ImportEndpoints.Start
+     a run Queued/Running already? ───────────────────────────→ 409
+     INSERT import_runs (Queued, trace_parent)
+     queue.EnqueueAsync(id) ── fails (RabbitMQ down) → run Failed → 503
+  │ ok
+  ▼
+     202 Accepted + Location: /api/imports/{id}     ← the request ends here
+════════════════════════ background from here on ════════════════════════
+③ QUEUE  holds the id          (which one: Program.cs, Queue:Provider)
+     InMemory: Channel<long> in RAM          → lost on a restart
+     RabbitMq: message in practice3-imports  → on disk, survives restarts
+  │
+  ▼
+④ CONSUMER  takes the id, makes a DI scope
+     InMemory: ImportWorker
+     RabbitMq: RabbitMqImportConsumer        (step 11c)
+  │
+  ▼
+⑤ PROCESSOR  ImportRunProcessor.ProcessAsync(id)
+     continue the POST's trace → Running
+     → CompanyImporter: Brreg pages → validate → upsert companies
+     → RoleImporter: roles, 5 calls at a time → find-or-create persons
+     → Succeeded / Failed + counts
+  │
+  ▼
+⑥ ACK  (RabbitMq only, 11c): "done" → RabbitMQ deletes the message
+
+CLIENT polls GET /api/imports/{id}:  Queued → Running → Succeeded
+```
+
+### Why it's built this way
+- **No connection in the constructor:** constructors can't `await`, and if RabbitMQ were down at startup
+  the app wouldn't start; this way only the POST fails (503).
+- **The second `null` check inside the lock:** two requests can pass the first check together; only the
+  first one through the lock opens the connection.
+- **Automatic recovery:** RabbitMQ.Client 7 reconnects the same connection by itself after a broker restart.
+- **`exchange: ""`:** the default exchange delivers to the queue named by the routing key; no setup.
+- **The provider is read from configuration directly:** registrations are decided before the app is
+  built, when `IOptions` doesn't exist yet. The endpoint only knows `IImportQueue`.
+- **`run.Error` keeps the details** for us; the caller gets only the general 503 title.
+
+### Checked
+- Scratch copy with a throwaway RabbitMQ: 202 and a durable queue with 1 persistent message (payload `1`,
+  delivery_mode 2); one connection `practice3-api` with 0 open channels; RabbitMQ stopped → 503 in 5 ms
+  and the run `Failed` with the reason, the next POST 503 again (not 409); RabbitMQ started → the
+  connection recovered by itself, the next POST 202 after ~6 s.
+- Your app: RabbitMQ down → 503 (run 8 `Failed`, "Could not queue the run: None of the specified
+  endpoints were reachable"); `docker start company-registry-rabbitmq-1` → 202 (run 9 `Queued`); the
+  next POST 409; the management UI shows `practice3-imports` durable with 1 ready message, 0 consumers,
+  and one connection `practice3-api`. Build 0 errors, `dotnet format` clean, 21 tests pass.
+
+### Mistakes
+None. Run 9 is left waiting in the queue on purpose: the 11c consumer picks it up.
