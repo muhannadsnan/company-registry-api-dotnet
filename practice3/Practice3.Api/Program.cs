@@ -90,14 +90,22 @@ builder.Services.AddAuthorizationBuilder()
 
 var app = builder.Build();
 
-// ASP.NET starts an Activity per request with a W3C trace id: the caller's (from a `traceparent`
+// ASP.NET starts an Activity per request with a W3C trace id: the caller's (from a traceparent
 // header) or a new one. Return it, so a caller can quote it, and it's the id in our log lines.
 app.Use(async (context, next) =>
 {
-    context.Response.Headers["X-Trace-Id"] = Activity.Current?.TraceId.ToString();
+    // Set just before the headers go out: the exception handler starts an error response over, which
+    // clears every header set earlier, so setting it here directly would lose it on a 500.
+    var traceId = Activity.Current?.TraceId.ToString();
+    context.Response.OnStarting(() =>
+    {
+        context.Response.Headers["X-Trace-Id"] = traceId;
+        return Task.CompletedTask;
+    });
     await next();
 });
 app.UseHttpLogging();
+app.UseExceptionHandler(); // an unexpected exception → a ProblemDetails 500, with no internals
 
 app.UseStatusCodePages(); // an error response with no body gets a body
 app.UseAuthentication(); // who are you? (sets the user from the token)

@@ -7,7 +7,8 @@ said the interview way), the code and a check list. The concepts are in [DOTNET-
 ("concept N"); the earlier rounds are in [PRACTICE2-NOTES.md](PRACTICE2-NOTES.md).
 
 **Finished on 2026-12-02, after step 11.** Steps 12–14 were skipped: more than a mid-level intro needs. Each
-skipped row says what to answer in an interview instead.
+skipped row says what to answer in an interview instead. Then an **extra round** (15–17) on mid-level
+topics practice3 didn't have yet, all common interview questions.
 
 | Step | What | Status |
 |---|---|---|
@@ -34,6 +35,9 @@ skipped row says what to answer in an interview instead.
 | 12 | RabbitMQ failure handling (retries, a dead-letter queue): **skipped**, more than a mid-level intro needs; what to say instead is in 11c, "Known gap" | ⏭️ |
 | 13 | SQL Server as a second EF provider: **skipped**. Interview line: "EF Core has a provider per database; I used Postgres. For SQL Server I'd swap the package and `UseNpgsql` for `UseSqlServer`, and generate new migrations, because they're written for one database." | ⏭️ |
 | 14 | Quality gates (git hooks with husky, CI as a required check): **skipped**. The main project's CI already builds and tests every push. Interview line: "CI builds and tests every push; as a required check, a red build can't be merged." | ⏭️ |
+| 15 | **Global error handler**: an unexpected exception becomes a ProblemDetails 500 with the trace id, and no internals |✅ |
+| 16 | **Caching**: a company read from memory instead of the database, and when the cache must be cleared | ⏳ |
+| 17 | **Optimistic concurrency**: two people save the same row; the second gets a 409 instead of overwriting | ⏳ |
 
 ---
 
@@ -1485,3 +1489,61 @@ await Task.Delay(Timeout.Infinite, stoppingToken);   // keeps the channel open u
 
 ### Mistakes
 None.
+
+---
+
+## Step 15: a global error handler
+
+**Spotlight: one place for unexpected errors.** Expected errors (400, 404, 409) are returned by the
+endpoints themselves. An exception nobody catches used to give an empty 500 in production (and the stack
+trace page in Development). `app.UseExceptionHandler()` catches it in one place, logs it, and returns the
+same standard JSON as every other error (ProblemDetails) with status 500 and the trace id. The details stay
+in the log, so a caller never sees the internals. PHP: `set_exception_handler()`, built into the pipeline.
+Interview line: "Expected errors are returned by the endpoints; unexpected ones go to one global exception
+handler, which logs them and returns a ProblemDetails 500 with a trace id, so a user can quote the id and I
+can find the log lines."
+
+```csharp
+app.Use(async (context, next) =>
+{
+    var traceId = Activity.Current?.TraceId.ToString();
+    context.Response.OnStarting(() =>              // just before the headers go out
+    {
+        context.Response.Headers["X-Trace-Id"] = traceId;
+        return Task.CompletedTask;
+    });
+    await next();
+});
+app.UseHttpLogging();
+app.UseExceptionHandler(); // an unexpected exception → a ProblemDetails 500, with no internals
+```
+
+The test (`ErrorTests.cs`) swaps one service for a version that always throws:
+```csharp
+var app = factory.WithWebHostBuilder(builder =>
+    builder.ConfigureTestServices(services => services.AddSingleton<IPasswordHasher<User>, ThrowingHasher>()));
+```
+
+### Why
+- **No arguments needed:** `UseExceptionHandler()` uses the ProblemDetails service from `AddProblemDetails()`
+  (step 1). Without it, the app would refuse to start.
+- **After `UseHttpLogging`:** middleware is an onion; the logging layer sits outside the handler, so it sees
+  the finished 500, and the request's log line says `StatusCode: 500`.
+- **`OnStarting` for the trace header:** the handler starts the response over, which clears every header set
+  before. A header added in `OnStarting` is added just before the response is sent, so it survives.
+- **Swapping a service in a test:** `WithWebHostBuilder` + `ConfigureTestServices` runs the same API with one
+  registration replaced: a common way to test an error path you can't cause from outside.
+- **Later (17):** an `IExceptionHandler` class turns one specific exception into a specific status (409).
+
+### Checked
+- Scratch copy: the new test fails without the line (the exception reaches the caller) and passes with it.
+  A forced exception gave `500`, `application/problem+json`, a `traceId` in the body equal to `X-Trace-Id`,
+  no exception message; the log had `ExceptionHandlerMiddleware` with the exception and one request line with
+  `StatusCode: 500`.
+- Your code: build 0 errors, `dotnet format` clean, 22 tests pass. After the clean-up, `boom` is an ordinary
+  401 again, with the trace header.
+
+### Mistakes
+- `app.UseHttpLogging();` ended up twice (once more below the new line), so every request would have been
+  logged twice. Removed.
+- The temporary `boom` line was still in `Login` (check list step 3). Removed.
