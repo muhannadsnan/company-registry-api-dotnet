@@ -2,241 +2,105 @@
 
 [![CI/CD](https://github.com/muhannadsnan/company-registry-api-dotnet/actions/workflows/ci.yml/badge.svg)](https://github.com/muhannadsnan/company-registry-api-dotnet/actions/workflows/ci.yml)
 
-A small full-stack app over Norwegian company data: an ASP.NET Core Web API that imports companies
-from [Enhetsregisteret](https://data.brreg.no/enhetsregisteret/api/dokumentasjon/no/index.html)
-(Brønnøysundregistrene) into PostgreSQL and serves them through a search API protected by scoped
-bearer tokens, with a React + TypeScript frontend on top.
+An ASP.NET Core API over Norwegian company data. It imports companies and their roles from
+[Brønnøysundregistrene](https://data.brreg.no/enhetsregisteret/api/dokumentasjon/no/index.html) into
+PostgreSQL in the background, and serves them through a search API protected by JWT tokens.
 
 **Live:** [company-registry-api-dotnet-latest.onrender.com](https://company-registry-api-dotnet-latest.onrender.com) ·
-[API docs](https://company-registry-api-dotnet-latest.onrender.com/docs)
+[API docs](https://company-registry-api-dotnet-latest.onrender.com/docs) ·
+[How it was built](https://company-registry-api-dotnet-latest.onrender.com/project)
 
-.NET 10 · ASP.NET Core (controllers) · Entity Framework Core · PostgreSQL · xUnit · Testcontainers ·
-React + TypeScript (Vite, Tailwind CSS) · Docker · GitHub Actions
+.NET 10 · ASP.NET Core minimal APIs · EF Core · PostgreSQL · xUnit · Testcontainers · RabbitMQ (optional) ·
+React + TypeScript · Docker · GitHub Actions
 
-It is deliberately small. The aim is a finished, tidy core where each part can be explained,
-not a large feature list.
+## How it was built
 
-## Live demo
+I built this API ([`practice3/`](practice3)) step by step to learn .NET, in practice and in theory. An AI
+assistant was my tutor: for each step it explained one concept and gave me the code. I typed it in myself,
+ran it, checked it with tests, and wrote down why each part is there, so I can explain all of it.
+The notes are in [My Learning](My%20Learning/PRACTICE3-NOTES.md).
 
-- Frontend: https://company-registry-api-dotnet-latest.onrender.com
-- API reference: https://company-registry-api-dotnet-latest.onrender.com/docs
+The first version, which AI agents mostly wrote on their own, and my earlier rebuilds are in
+[`practices/`](practices).
 
-It runs on Render's free plan with a free Neon Postgres, both in Frankfurt. After 15 minutes
-without traffic it goes to sleep, so the first request can take up to a minute.
+## What it does
 
-The demo has a public **read-only** client, so you can try the API without asking:
+- Imports the AS and ASA companies in Horten and Tønsberg (about 7,000) and their roles (about 26,000).
+- `POST /api/imports` answers 202 at once; a background worker runs the import from a queue: in memory by
+  default, or RabbitMQ with one config switch.
+- The import is an upsert: new companies are added and changed ones updated, so running it twice changes nothing.
+- Search companies by name, look one up by organisation number (MOD11-checked), list its roles, and search
+  people with the companies they hold roles in. People show their birth year only.
+- JWT login with two scopes: `companies.read` and `companies.import`. Every endpoint needs a login unless
+  it says otherwise.
+- One trace id per request, in every log line and in the response, carried into the background import.
+- Errors are ProblemDetails: 400 for bad input, 404, 409, and a 500 with the trace id and no internals.
+
+## Endpoints
+
+| Method | Path | What | Who |
+|---|---|---|---|
+| POST | `/api/auth/login` | Log in, get a token | Anyone |
+| GET | `/api/companies?name=&orgForm=&page=&pageSize=` | Search companies | Reader |
+| GET | `/api/companies/{orgnr}` | One company | Anyone |
+| GET | `/api/companies/{orgnr}/roles` | Its roles | Reader |
+| GET | `/api/persons?name=` | People and their roles | Reader |
+| POST | `/api/imports` | Start an import (202, or 409 if one is running) | Importer |
+| GET | `/api/imports`, `/api/imports/{id}` | Import runs and their results | Importer |
+| GET | `/health` | The app and its database are up | Anyone |
+
+Try it with the public, read-only demo account:
 
 ```bash
 BASE=https://company-registry-api-dotnet-latest.onrender.com
-TOKEN=$(curl -s -X POST $BASE/connect/token \
-  -d grant_type=client_credentials -d client_id=demo-reader -d client_secret=reader-secret | jq -r .access_token)
+TOKEN=$(curl -s $BASE/api/auth/login -H 'Content-Type: application/json' \
+  -d '{"username":"demo-reader","password":"read-only-demo"}' | jq -r .token)
 curl -s "$BASE/api/companies?name=horten&pageSize=5" -H "Authorization: Bearer $TOKEN"
 ```
 
-The client that may start imports has a secret that is only set on the server.
+The site runs on Render's free plan with a free Neon Postgres. After 15 minutes without traffic it sleeps,
+so the first request can take up to a minute.
 
 ## Run it
 
 You need Docker and the .NET 10 SDK.
 
 ```bash
-docker compose up -d                                # Postgres on localhost:5433
-dotnet run --project src/CompanyRegistry.Api        # API on http://localhost:5080, migrates the database on start
+docker compose up -d db                          # Postgres on localhost:5433
+cd practice3/Practice3.Api
+dotnet user-secrets set Jwt:SigningKey "$(openssl rand -base64 48)"
+Database__MigrateOnStartup=true Seed__AdminPassword=choose-one dotnet run   # http://localhost:5030
 ```
 
-Optional: use RabbitMQ instead of the in-process queue (management UI on http://localhost:15672, guest/guest):
+With `Database__MigrateOnStartup=true` the app creates the database and the `admin` user on start. Log in as
+`admin`, `POST /api/imports`, and the data arrives in about a minute. The API reference is at
+http://localhost:5030/docs.
 
-```bash
-docker compose up -d rabbitmq
-Queue__Provider=RabbitMq dotnet run --project src/CompanyRegistry.Api
-```
+Tests: `dotnet test practice3/Practice3.slnx` (Docker must be running; each run starts a throwaway Postgres).
 
-Get a token, start an import, and search:
+The frontend in [`web/`](web) is the earlier one, adapted to this API. A new one follows.
 
-```bash
-# 1. Client-credentials token (development clients are in appsettings.Development.json)
-TOKEN=$(curl -s -X POST localhost:5080/connect/token \
-  -d grant_type=client_credentials -d client_id=demo-importer -d client_secret=importer-secret | jq -r .access_token)
+## CI/CD
 
-# 2. Queue an import. Returns 202 Accepted and a Location to poll.
-curl -s -X POST localhost:5080/api/imports -H "Authorization: Bearer $TOKEN"
-curl -s localhost:5080/api/imports/1 -H "Authorization: Bearer $TOKEN"
-
-# 3. Search
-curl -s "localhost:5080/api/companies?name=bil&pageSize=5" -H "Authorization: Bearer $TOKEN"
-curl -s localhost:5080/api/companies/912855414 -H "Authorization: Bearer $TOKEN"
-```
-
-By default the import fetches all AS and ASA companies in Horten and Tønsberg, about 7,200
-companies. That takes roughly five seconds. The filter is set under `Import` in `appsettings.json`.
-Brreg's municipality filter matches the postal address as well as the business address, so a
-few imported companies have their business address in another municipality.
-
-Interactive API reference: http://localhost:5080/docs (development only; paste the token into the auth field).
-
-Frontend, in a second terminal (Node 24). Vite proxies `/api` and `/connect` to the API on 5080:
-
-```bash
-cd web && npm install && npm run dev               # http://localhost:5173
-```
-
-Tests: `dotnet test`. Docker must be running, because the integration tests start their own Postgres.
-
-## Endpoints
-
-| Method | Path | Scope | |
-|---|---|---|---|
-| `GET` | `/api/companies` | `companies.read` | Search. Filters: `name`, `organisationForm`, `postalCode`, `registeredFrom`, `registeredTo`, `page`, `pageSize` |
-| `GET` | `/api/companies/{orgnr}` | `companies.read` | One company. 400 if the number fails MOD11, 404 if unknown |
-| `POST` | `/api/imports` | `companies.import` | Queue an import. 202, or 409 if one is already running |
-| `GET` | `/api/imports`, `/api/imports/{id}` | `companies.import` | Import history with row counts |
-| `POST` | `/connect/token` | none | Development token endpoint (client credentials) |
-| `GET` | `/health` | none | Checks the database connection |
-
-Errors are returned as RFC 9457 problem details, and each one includes the request's `correlationId`.
-
-## Design choices
-
-### Import
-
-- **Typed `HttpClient` via `IHttpClientFactory`**, with the standard resilience handler
-  (retries with backoff, timeouts, circuit breaker). Brreg occasionally answers with a 5xx.
-  The import should retry those, not fail on the first one.
-- **Queued, not run inside the request.** `POST /api/imports` writes an `import_runs` row
-  and puts its id on a queue: an in-process `Channel` by default, or RabbitMQ when
-  `Queue__Provider=RabbitMq` (local only; the hosted demo uses the in-process queue).
-  A `BackgroundService` takes runs off the queue one at a time. The caller gets `202 Accepted` at once and polls the run. Only one import may
-  be queued or running at a time.
-- **Validated at the boundary.** Every unit is checked before it is stored: the organisation
-  number must pass MOD11, and the name and organisation form must be present. Rejected rows are
-  counted and logged with the reason, not silently dropped.
-- **Upsert, safe to re-run.** Each page loads the existing companies it contains in one query.
-  New ones are inserted and existing ones are updated. EF Core's change tracking compares
-  against the loaded values, so an unchanged company produces no SQL at all. A second run over
-  the same data reports every row as unchanged and writes nothing.
-- **One transaction per page.** A failure on page 7 keeps pages 1–6. Running the import again
-  picks up where it failed, because the upsert makes repeats harmless.
-- **The import log is a table.** `import_runs` records who triggered each run and when, how it
-  ended, and rows read, inserted, updated, unchanged and rejected. Runs that were interrupted by
-  a restart are marked `Abandoned` on startup, so none stay "Running" forever.
-- **RabbitMQ mode: acked only when done.** The consumer uses manual acks and a prefetch of 1, so
-  a run's message is deleted only after the import finishes. A crash or a graceful shutdown puts it
-  back on the queue and the next start runs it again; a run that already finished is skipped.
-  Publishing after the database commit is not atomic; a real system would use an outbox table.
-- **Only business fields are stored.** Brreg also returns e-mail addresses and phone numbers;
-  the API does not read them.
-
-**Limits.** The Brreg search API will not page past 10,000 rows. The full register (~1.2M
-units) would come from the bulk download plus the `oppdateringer` change feed, written with
-`INSERT … ON CONFLICT` or `COPY` instead of tracked entities. Units that disappear from Brreg
-are not handled; a complete version would mark them deleted from the change feed.
-
-### Data access
-
-- **EF Core with migrations** (`src/CompanyRegistry.Api/Data/Migrations`). Tables and columns
-  are snake_case, so the database reads naturally in `psql`.
-- **The organisation number is the primary key.** It is the natural, stable identifier, and it
-  is what the upsert matches on.
-- **Controllers use `DbContext` directly.** `DbContext` is already a unit of work and `DbSet` is
-  already a repository. In an API this small, a repository layer on top would only forward calls.
-- **Read queries use `AsNoTracking()`** and project straight into DTOs with `Select`, so
-  only the needed columns are fetched and nothing is tracked for a read.
-- **The search is composed as an `IQueryable`.** Each filter adds a `Where`, and nothing runs
-  until `CountAsync` / `ToListAsync`, which send one SQL statement each. The name search uses
-  `ILIKE` with escaped wildcards, so a `%` in user input is treated as text.
-
-### Authentication and authorisation
-
-- **Authentication** (who is calling) is JWT bearer validation: issuer, audience, lifetime and
-  signature.
-- **Authorisation** (what they may do) is by policy. Each policy requires a scope in the token's
-  `scope` claim: `companies.read` to search, `companies.import` to start imports. A reader token
-  that tries to import gets 403, and a missing or invalid token gets 401.
-- **Secure by default.** A fallback policy requires a valid token on every endpoint, so an
-  endpoint someone forgot to annotate is closed, not open. Only `/health`, the token endpoint
-  and the docs opt out.
-
-**How this maps to Maskinporten.** Maskinporten is an OAuth 2.0 server for machine-to-machine
-access between organisations, and the flow has the same shape as here:
-
-| | This project | With Maskinporten |
-|---|---|---|
-| Client proves who it is | `client_id` + `client_secret` to `/connect/token` | A JWT grant signed with the organisation's certificate or key |
-| Token issued by | `DevTokenIssuer` (HMAC, local only) | Maskinporten (RS256), with the scopes the client has been granted |
-| API validates the token | Symmetric key from config | Maskinporten's public keys, fetched from its metadata/JWKS endpoint |
-| API checks access | Policy requires a scope | Unchanged: same policies, same `scope` claim |
-
-To move to Maskinporten you would delete the token endpoint and `DevTokenIssuer`, and configure
-`AddJwtBearer` with Maskinporten's `Authority` and the API's audience. The controllers and
-policies stay as they are. This project does not integrate with Maskinporten itself.
-
-### Logging and traceability
-
-- **Structured JSON logs** through `ILogger<T>` and message templates, so `{OrganisationNumber}`
-  or `{RowsRejected}` become fields you can search on, not text inside a sentence.
-- **Correlation id per request.** It is taken from `X-Correlation-ID` if the caller sends a safe
-  value, or generated otherwise. It is returned in the response header, attached to every log
-  line in the request, and included in error responses.
-- **Traceability across the background boundary.** The id that started an import is stored on
-  the `import_runs` row, and the worker logs the whole run under it. One id leads from the HTTP
-  call to every line the import wrote.
-
-In a larger system I would use OpenTelemetry and W3C `traceparent` for this. A correlation id
-header is the same idea at a size that fits this project.
-
-### Tests
-
-- **Unit tests** for the MOD11 validator: real numbers, wrong check digits, wrong lengths, and
-  the prefixes where no valid check digit exists.
-- **Integration tests** run the real application in memory with `WebApplicationFactory`,
-  against a real Postgres started by Testcontainers, with Brreg replaced by a fake HTTP handler.
-  They cover 401, 403, scope limiting, search, MOD11 rejection on the endpoint, and the full
-  import pipeline: rejecting a bad row, inserting, then updating one row and leaving the other
-  untouched on a second run.
-
-### CI/CD
-
-One GitHub Actions workflow, on every push:
-
-1. **CI, backend:** check formatting, scan NuGet packages for known vulnerabilities, build with
-   warnings as errors, fail if an entity changed without a migration, then run all tests.
-2. **CI, frontend** (in parallel): `npm ci`, ESLint, `npm audit`, then a type-checked production build.
-3. **CD:** only on `main`, and only if both CI jobs passed. Build a Docker image, push it to
-   GitHub Container Registry tagged with the commit SHA, and call Render's deploy hook with that
-   exact tag. Render pulls the image and switches over once `/health` answers.
-
-The image is a three-stage build: Node builds the React app, the .NET SDK compiles the API, and the
-runtime image carries only the published API plus the built frontend in `wwwroot`, running as a
-non-root user. ASP.NET Core serves the frontend's files and sends React routes such as
-`/companies/912855414` to `index.html`, so the site and the API share one origin and need no CORS. All configuration comes from environment variables
-(`ConnectionStrings__Companies`, `Auth__SigningKey`, …), so the same image runs locally and in
-the cloud. The same pattern on Azure would be Azure Container Registry plus Container Apps or
-App Service.
-
-## Learning notes
-
-[My Learning](My%20Learning/) holds the notes I wrote while refreshing C#/.NET and moving from Vue to
-React with this project: core .NET concepts, how the API is built, the React frontend, and CI/CD.
+GitHub Actions on every push: format check, vulnerable-package scan, build with warnings as errors, a check
+for missing migrations, and all tests; the frontend is linted, audited and built. On `main`, if all of that
+passes, a Docker image is pushed to GitHub Container Registry and Render deploys that exact image.
+The image serves the API and the built React app from one origin.
 
 ## Layout
 
 ```
-src/CompanyRegistry.Api/
-  Program.cs            DI registrations and the middleware pipeline
-  Controllers/          Companies, Imports, Token
-  Data/                 Entities, AppDbContext, migrations
-  Domain/               OrganisationNumber (MOD11)
-  Import/               BrregClient, CompanyImporter, ImportQueue, ImportWorker, ImportScheduler
-  Import/RabbitMq/      Optional RabbitMQ publisher and consumer
-  Auth/                 Scopes and policies, AuthOptions, DevTokenIssuer
-  Infrastructure/       Correlation id middleware, OpenAPI bearer scheme
-tests/CompanyRegistry.Tests/
-web/                    React + TypeScript frontend (Vite, Tailwind CSS): src/api.ts, src/Layout.tsx, src/pages/
+practice3/Practice3.Api/
+  Program.cs          services and the middleware pipeline
+  Endpoints/          companies, persons, imports, auth (minimal API route groups)
+  Contracts/          request and response records
+  Data/               entities, AppDbContext, EF configurations, migrations, the user seeder
+  Domain/             the organisation number check (MOD11)
+  Import/             the importers, the in-memory queue and worker; RabbitMq/ for the RabbitMQ version
+  Brreg/              the typed HttpClient for Brønnøysundregistrene
+  Auth/               JWT options, the token service, scopes
+practice3/Practice3.Tests/   unit and integration tests
+web/                  React + TypeScript frontend
+practices/            earlier versions, kept for reference
+My Learning/          my notes for each step
 ```
-
-## Not done here
-
-There is no real Maskinporten integration; the hosted demo uses the built-in development token
-issuer with a public read-only client. Migrations run on startup for convenience. In a real
-deployment they would run as an EF migration bundle in the pipeline before the new version starts,
-and secrets would come from a vault such as Azure Key Vault rather than plain environment variables.

@@ -46,11 +46,12 @@ in every log line, and integration tests on a real Postgres in Docker."
   so it creates a scope for each run and gets a fresh `DbContext` from it.
 - **"How do you test it?"** Against a real Postgres in Docker, not an in-memory fake, so the SQL, the
   constraints and the migrations are tested too.
-- **"What would you add for production?"** A global exception handler, retries and a dead-letter queue for
-  failed messages, health checks, and caching for the read endpoints.
+- **"What would you add for production?"** Retries and a dead-letter queue for failed messages, caching
+  for the read endpoints, and a shared cache like Redis when there's more than one server.
 
 ## Say it honestly
 
-- It's a practice project on my machine, not in production. (The main project is the one that runs live.)
+- It runs live as a demo on Render's free plan, with a free Neon Postgres. It's a demo, not a production
+  system with real users.
 - How it was made: "I built it step by step, as a guided practice project, to learn minimal APIs, EF Core
   and messaging in .NET."
