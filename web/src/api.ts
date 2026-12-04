@@ -13,7 +13,27 @@ export type Company = {
     organisationFormCode: string
     address: Address
     registrationDate: string | null
-    lastChangedAt: string
+    lastChangedAt: string | null
+}
+
+// What the practice3 API sends. It has no address and no change date, so toCompany fills those with null
+// and the pages show "–". The new frontend will use this shape directly.
+type CompanyDto = {
+    orgnr: string
+    name: string
+    orgForm: string
+    registrationDate: string | null
+}
+
+function toCompany(c: CompanyDto): Company {
+    return {
+        organisationNumber: c.orgnr,
+        name: c.name,
+        organisationFormCode: c.orgForm,
+        address: { street: null, postalCode: null, postalPlace: null, municipalityNumber: null, municipality: null },
+        registrationDate: c.registrationDate,
+        lastChangedAt: null,
+    }
 }
 
 export type PagedResult<T> = {
@@ -34,23 +54,20 @@ export class ApiError extends Error {
 
 let token: string | null = null
 
-// A public, read-only demo client (scope companies.read), standing in for Maskinporten. Fine for a demo;
-// a real frontend never holds a client secret: it would log the user in and get a token for that user.
+// The public, read-only demo account (scope companies.read). Its password is public on purpose: the account
+// can only read. A real frontend would show a login form and use each user's own token.
 async function getToken(): Promise<string> {
     if (token) return token
 
-    const response = await fetch('/connect/token', {
+    const response = await fetch('/api/auth/login', {
         method: 'POST',
-        body: new URLSearchParams({
-            grant_type: 'client_credentials',
-            client_id: 'demo-reader',
-            client_secret: 'reader-secret',
-        }),
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ username: 'demo-reader', password: 'read-only-demo' }),
     })
-    if (!response.ok) throw new ApiError(response.status, `Token request failed (${response.status})`)
+    if (!response.ok) throw new ApiError(response.status, `Login failed (${response.status})`)
 
-    const data: { access_token: string } = await response.json()
-    token = data.access_token
+    const data: { token: string } = await response.json()
+    token = data.token
     return token
 }
 
@@ -65,11 +82,12 @@ async function apiFetch<T>(url: string, retry = true): Promise<T> {
     return response.json()
 }
 
-export function searchCompanies(name: string, page = 1, pageSize = 20) {
+export async function searchCompanies(name: string, page = 1, pageSize = 20): Promise<PagedResult<Company>> {
     const params = new URLSearchParams({ name, page: String(page), pageSize: String(pageSize) })
-    return apiFetch<PagedResult<Company>>(`/api/companies?${params}`)
+    const result = await apiFetch<PagedResult<CompanyDto>>(`/api/companies?${params}`)
+    return { ...result, items: result.items.map(toCompany) }
 }
 
-export function getCompany(orgnr: string) {
-    return apiFetch<Company>(`/api/companies/${encodeURIComponent(orgnr)}`)
+export async function getCompany(orgnr: string): Promise<Company> {
+    return toCompany(await apiFetch<CompanyDto>(`/api/companies/${encodeURIComponent(orgnr)}`))
 }

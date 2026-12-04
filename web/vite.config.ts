@@ -6,12 +6,11 @@ import { defineConfig } from 'vite'
 export default defineConfig({
     plugins: [react(), tailwindcss()],
     server: {
-        // In development the API runs on 5080; in production it serves this app itself (one origin).
+        // In development the practice3 API runs on 5030; in production it serves this app itself (one origin).
         proxy: {
-            '/api': 'http://localhost:5080',
-            '/connect': 'http://localhost:5080',
-            '/docs': 'http://localhost:5080',
-            '/openapi': 'http://localhost:5080',
+            '/api': 'http://localhost:5030',
+            '/docs': 'http://localhost:5030',
+            '/openapi': 'http://localhost:5030',
         },
     },
 })

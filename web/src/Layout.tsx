@@ -8,6 +8,13 @@ export default function Layout() {
 
     return (
         <div className="flex min-h-screen flex-col bg-gray-900 text-gray-200">
+            <div
+                role="status"
+                className="border-b border-amber-800 bg-amber-950 px-4 py-2 text-center text-sm text-amber-200"
+            >
+                This is the old frontend on the new API, so some fields show "–". A new frontend is coming as soon as
+                the current backend improvements are finished.
+            </div>
             <header className="border-b border-gray-700 bg-gray-800">
                 <div className="mx-auto flex max-w-4xl flex-wrap items-center gap-x-6 gap-y-2 px-4 py-3">
                     <h1 className="text-xl font-semibold">
@@ -21,8 +28,8 @@ export default function Layout() {
                             <NavLink to="/companies" className={navClass}>
                                 Search
                             </NavLink>
-                            <NavLink to="/about" className={navClass}>
-                                About
+                            <NavLink to="/project" className={navClass}>
+                                Docs
                             </NavLink>
                         </div>
                         <span className="rounded border border-gray-700 px-2 py-0.5 text-xs text-gray-400">

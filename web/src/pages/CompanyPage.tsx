@@ -66,7 +66,7 @@ export default function CompanyPage() {
                         <dt className="text-gray-400">Registered</dt>
                         <dd>{company.registrationDate ?? '–'}</dd>
                         <dt className="text-gray-400">Changed by import</dt>
-                        <dd>{company.lastChangedAt.slice(0, 10)}</dd>
+                        <dd>{company.lastChangedAt?.slice(0, 10) ?? '–'}</dd>
                     </dl>
                 </>
             )}

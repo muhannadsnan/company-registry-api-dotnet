@@ -3,7 +3,7 @@ import Layout from './Layout'
 import HomePage from './pages/HomePage'
 import SearchPage from './pages/SearchPage'
 import CompanyPage from './pages/CompanyPage'
-import AboutPage from './pages/AboutPage'
+import ProjectPage from './pages/ProjectPage'
 import NotFoundPage from './pages/NotFoundPage'
 
 export default function App() {
@@ -14,7 +14,7 @@ export default function App() {
                 <Route path="/" element={<HomePage />} />
                 <Route path="/companies" element={<SearchPage />} />
                 <Route path="/companies/:orgnr" element={<CompanyPage />} />
-                <Route path="/about" element={<AboutPage />} />
+                <Route path="/project" element={<ProjectPage />} />
                 <Route path="*" element={<NotFoundPage />} />
             </Route>
         </Routes>
