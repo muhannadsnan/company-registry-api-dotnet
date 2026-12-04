@@ -1,5 +1,7 @@
 # .NET Web API: how it is built (company-registry-api-dotnet)
 
+> Moved in December 2026: this project now lives in `practices/ai-first-version/`. Paths below are relative to that folder.
+
 ASP.NET Core (.NET 10 LTS) · Entity Framework Core · PostgreSQL · xUnit · Testcontainers · Docker · GitHub Actions.
 Every file a developer writes by hand, with notes. The code blocks are copied from the repo (23 Oct 2026).
 

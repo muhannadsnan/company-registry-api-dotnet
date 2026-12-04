@@ -1,5 +1,7 @@
 # Practice2 notes: the API, step by step
 
+> Moved in December 2026: this project now lives in `practices/practice2/`. Paths below are relative to that folder.
+
 The second rebuild of the API, in `practice2/`. One section per step: the commands, the code, and why
 each part is there. The table below is the step list, including the steps still to come; the React steps
 and the later rounds are in [What comes next](#what-comes-next). The concepts are in

@@ -1,5 +1,7 @@
 # React + TypeScript: what I built and learned
 
+> Moved in December 2026: `practice/` is now `practices/practice1/`, and `practice2/` is `practices/practice2/`. `web/` stayed where it was.
+
 Two frontends, both typed by me with an AI tutor guiding the steps:
 
 - **Part 1 (22 Oct 2026):** `web/`, the real project's frontend: a company search page and a company page.

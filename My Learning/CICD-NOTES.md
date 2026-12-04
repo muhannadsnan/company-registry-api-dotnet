@@ -1,5 +1,7 @@
 # CI/CD by hand, then automated
 
+> December 2026: CI and the Docker image now build `practice3/`; the commands below are from when they built the first project, now in `practices/ai-first-version/`.
+
 What a person would do to get this project from code to a live site with no pipeline,
 step by step, and how each step became part of `.github/workflows/ci.yml`.
 
