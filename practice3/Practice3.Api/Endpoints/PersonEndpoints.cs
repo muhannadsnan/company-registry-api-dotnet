@@ -35,7 +35,7 @@ public static class PersonEndpoints
             .Select(p => new PersonDto(
                 p.Id,
                 p.Name,
-                p.BirthDate,
+                p.BirthDate.Year,
                 p.Roles
                     .OrderBy(r => r.Company!.Name)
                     .Select(r => new PersonRoleDto(r.Orgnr, r.Company!.Name, r.RoleType, r.Resigned))

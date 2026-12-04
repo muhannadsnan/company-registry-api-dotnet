@@ -10,10 +10,10 @@ RUN npm run build
 FROM mcr.microsoft.com/dotnet/sdk:10.0 AS build
 WORKDIR /src
 COPY global.json ./
-COPY src/CompanyRegistry.Api/CompanyRegistry.Api.csproj src/CompanyRegistry.Api/
-RUN dotnet restore src/CompanyRegistry.Api/CompanyRegistry.Api.csproj
-COPY src/ src/
-RUN dotnet publish src/CompanyRegistry.Api --configuration Release --no-restore --output /app
+COPY practice3/Practice3.Api/Practice3.Api.csproj practice3/Practice3.Api/
+RUN dotnet restore practice3/Practice3.Api/Practice3.Api.csproj
+COPY practice3/Practice3.Api/ practice3/Practice3.Api/
+RUN dotnet publish practice3/Practice3.Api --configuration Release --no-restore --output /app
 
 # Runtime stage: only the ASP.NET runtime and the published app, running as a non-root user.
 FROM mcr.microsoft.com/dotnet/aspnet:10.0
@@ -23,4 +23,4 @@ COPY --from=web /web/dist ./wwwroot
 USER $APP_UID
 ENV ASPNETCORE_HTTP_PORTS=8080
 EXPOSE 8080
-ENTRYPOINT ["dotnet", "CompanyRegistry.Api.dll"]
+ENTRYPOINT ["dotnet", "Practice3.Api.dll"]

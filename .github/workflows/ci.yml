@@ -16,29 +16,30 @@ jobs:
         with:
           dotnet-version: 10.0.x
 
+      # The deployed API is practice3; the older projects in practices/ are kept for reference only.
       - name: Restore
-        run: dotnet restore
+        run: dotnet restore practice3/Practice3.slnx
 
       - name: Check formatting
-        run: dotnet format --verify-no-changes --no-restore
+        run: dotnet format practice3/Practice3.slnx --verify-no-changes --no-restore
 
       - name: Check for vulnerable packages
         run: |
-          dotnet list package --vulnerable --include-transitive | tee vulnerable.txt
+          dotnet list practice3/Practice3.slnx package --vulnerable --include-transitive | tee vulnerable.txt
           ! grep -q "has the following vulnerable packages" vulnerable.txt
 
       - name: Build
-        run: dotnet build --no-restore --configuration Release -warnaserror
+        run: dotnet build practice3/Practice3.slnx --no-restore --configuration Release -warnaserror
 
       # Fails if an entity was changed without adding a migration for it.
       - name: Check for missing migrations
         run: |
           dotnet tool restore
-          dotnet ef migrations has-pending-model-changes --project src/CompanyRegistry.Api --configuration Release --no-build
+          dotnet ef migrations has-pending-model-changes --project practice3/Practice3.Api --configuration Release --no-build
 
       # Integration tests start a throwaway Postgres with Testcontainers; the runner already has Docker.
       - name: Test
-        run: dotnet test --no-build --configuration Release --logger "trx;LogFileName=results.trx" --results-directory test-results
+        run: dotnet test practice3/Practice3.slnx --no-build --configuration Release --logger "trx;LogFileName=results.trx" --results-directory test-results
 
       - name: Upload test results
         if: always()

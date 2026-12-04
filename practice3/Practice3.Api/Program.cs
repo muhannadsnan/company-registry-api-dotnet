@@ -12,6 +12,7 @@ using Practice3.Api.Data;
 using Practice3.Api.Endpoints;
 using Practice3.Api.Import;
 using Practice3.Api.Import.RabbitMq;
+using Scalar.AspNetCore;
 
 var builder = WebApplication.CreateBuilder(args);
 
@@ -30,6 +31,9 @@ builder.Services.AddHttpLogging(options =>
 builder.Services.AddDbContext<AppDbContext>(options =>
     options.UseNpgsql(builder.Configuration.GetConnectionString("Practice3"))
         .UseSnakeCaseNamingConvention());
+
+// GET /health: 200 when the app runs and the database answers. Render checks it after every deploy.
+builder.Services.AddHealthChecks().AddDbContextCheck<AppDbContext>("database");
 
 builder.Services.AddHttpClient<BrregClient>(http =>
     {
@@ -108,18 +112,49 @@ app.UseHttpLogging();
 app.UseExceptionHandler(); // an unexpected exception → a ProblemDetails 500, with no internals
 
 app.UseStatusCodePages(); // an error response with no body gets a body
+
+// The React frontend, when it has been built into wwwroot (the Docker image does that).
+// Locally the Vite dev server serves it instead, so there is nothing to serve here.
+var hasFrontend = app.Environment.WebRootFileProvider.GetFileInfo("index.html").Exists;
+if (hasFrontend)
+{
+    app.UseDefaultFiles(); // "/" → index.html
+    app.UseStaticFiles(); // before authentication: the app's files need no token
+}
+
 app.UseAuthentication(); // who are you? (sets the user from the token)
 app.UseAuthorization(); // may you? (checks the endpoint's policy)
 
-// Configure the HTTP request pipeline.
-if (app.Environment.IsDevelopment())
+app.MapHealthChecks("/health").AllowAnonymous();
+
+// The OpenAPI document and a page to read and try it (Scalar) at /docs.
+if (app.Configuration.GetValue<bool>("Docs:Enabled"))
 {
     app.MapOpenApi().AllowAnonymous(); // the fallback would give the document a 401 too
+    app.MapScalarApiReference("/docs", o => o.WithTitle("Practice3 API").DisableAgent().DisableTelemetry())
+        .AllowAnonymous();
 }
 
 CompanyEndpoints.Map(app);
 ImportEndpoints.Map(app);
 PersonEndpoints.Map(app);
 AuthEndpoints.Map(app);
+
+if (hasFrontend)
+{
+    // Paths like /companies/912855414 are React routes, so they get the app's index.html.
+    // "nonfile" skips paths with a file extension (/assets/*.js); the regex leaves unknown /api paths alone.
+    app.MapFallbackToFile("{*path:nonfile:regex(^(?!api/).*$)}", "index.html").AllowAnonymous();
+}
+
+// On Render: bring the database up to date, then create the users named in the configuration.
+// Locally and in the tests this is off; there the migrations run by hand or in the test factory.
+if (app.Configuration.GetValue<bool>("Database:MigrateOnStartup"))
+{
+    await using var scope = app.Services.CreateAsyncScope();
+    var db = scope.ServiceProvider.GetRequiredService<AppDbContext>();
+    await db.Database.MigrateAsync();
+    await UserSeeder.SeedAsync(db, scope.ServiceProvider.GetRequiredService<IPasswordHasher<User>>(), app.Configuration);
+}
 
 app.Run();

@@ -92,7 +92,7 @@ public static class CompanyEndpoints
                 r.Resigned,
                 r.PersonId,
                 r.Person != null ? r.Person.Name : null,
-                r.Person != null ? r.Person.BirthDate : null,
+                r.Person != null ? r.Person.BirthDate.Year : null, // the year only, see CompanyRoleDto
                 r.UnitOrgnr,
                 r.UnitName))
             .ToListAsync(ct);
