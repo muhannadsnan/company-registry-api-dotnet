@@ -11,7 +11,7 @@ bearer tokens, with a React + TypeScript frontend on top.
 [API docs](https://company-registry-api-dotnet-latest.onrender.com/docs)
 
 .NET 10 · ASP.NET Core (controllers) · Entity Framework Core · PostgreSQL · xUnit · Testcontainers ·
-React + TypeScript (Vite) · Docker · GitHub Actions
+React + TypeScript (Vite, Tailwind CSS) · Docker · GitHub Actions
 
 It is deliberately small. The aim is a finished, tidy core where each part can be explained,
 not a large feature list.
@@ -231,7 +231,7 @@ src/CompanyRegistry.Api/
   Auth/                 Scopes and policies, AuthOptions, DevTokenIssuer
   Infrastructure/       Correlation id middleware, OpenAPI bearer scheme
 tests/CompanyRegistry.Tests/
-web/                    React + TypeScript frontend (Vite): src/api.ts and src/page/
+web/                    React + TypeScript frontend (Vite, Tailwind CSS): src/api.ts, src/Layout.tsx, src/pages/
 ```
 
 ## Not done here
