@@ -78,7 +78,9 @@ http://localhost:5030/docs.
 
 Tests: `dotnet test practice3/Practice3.slnx` (Docker must be running; each run starts a throwaway Postgres).
 
-The frontend in [`web/`](web) is the earlier one, adapted to this API. A new one follows.
+The frontend in [`web/`](web) is my React + TypeScript app from practice2 (Tailwind CSS, a layout route, a login
+form with a one-click demo account, and an Imports page for `admin`), adapted to this API. In development it runs
+with `npm run dev` and proxies `/api` to http://localhost:5030.
 
 ## CI/CD
 

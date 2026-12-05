@@ -1,42 +1,14 @@
+import { clearSession, loadSession } from './auth/session'
+
 // The C# records, as the JSON arrives (camelCase).
-export type Address = {
-    street: string | null
-    postalCode: string | null
-    postalPlace: string | null
-    municipalityNumber: string | null
-    municipality: string | null
-}
-
-export type Company = {
-    organisationNumber: string
-    name: string
-    organisationFormCode: string
-    address: Address
-    registrationDate: string | null
-    lastChangedAt: string | null
-}
-
-// What the practice3 API sends. It has no address and no change date, so toCompany fills those with null
-// and the pages show "–". The new frontend will use this shape directly.
-type CompanyDto = {
+export type CompanyDto = {
     orgnr: string
     name: string
     orgForm: string
     registrationDate: string | null
 }
 
-function toCompany(c: CompanyDto): Company {
-    return {
-        organisationNumber: c.orgnr,
-        name: c.name,
-        organisationFormCode: c.orgForm,
-        address: { street: null, postalCode: null, postalPlace: null, municipalityNumber: null, municipality: null },
-        registrationDate: c.registrationDate,
-        lastChangedAt: null,
-    }
-}
-
-export type PagedResult<T> = {
+export type PageResult<T> = {
     items: T[]
     page: number
     pageSize: number
@@ -52,42 +24,72 @@ export class ApiError extends Error {
     }
 }
 
-let token: string | null = null
-
-// The public, read-only demo account (scope companies.read). Its password is public on purpose: the account
-// can only read. A real frontend would show a login form and use each user's own token.
-async function getToken(): Promise<string> {
-    if (token) return token
-
-    const response = await fetch('/api/auth/login', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ username: 'demo-reader', password: 'read-only-demo' }),
-    })
-    if (!response.ok) throw new ApiError(response.status, `Login failed (${response.status})`)
-
-    const data: { token: string } = await response.json()
-    token = data.token
-    return token
+// A role holder is a person or a unit (another company); the other fields are null.
+export type RoleDto = {
+    roleType: string // Brreg's code, e.g. DAGL; roleName() in helpers.ts gives the words
+    resigned: boolean
+    personId: number | null
+    personName: string | null
+    birthYear: number | null // the year only: the site is public
+    unitOrgnr: string | null
+    unitName: string | null
 }
 
+//====================================================
+
 // Every API call goes through here: the one place that knows about the token.
-async function apiFetch<T>(url: string, retry = true): Promise<T> {
-    const response = await fetch(url, { headers: { Authorization: `Bearer ${await getToken()}` } })
-    if (response.status === 401 && retry) {
-        token = null // the token lives an hour; a page left open gets a new one, once
-        return apiFetch<T>(url, false)
+async function apiFetch<T>(url: string, init?: RequestInit): Promise<T> {
+    const session = loadSession()
+    const headers = new Headers(init?.headers)
+    if (session) headers.set('Authorization', `Bearer ${session.token}`)
+    const response = await fetch(url, { ...init, headers })
+    // Session expired or invalidated, not wrong username/password..
+    // Therefore we don't use apiFetch in LoginPage
+    if (response.status === 401 && session) {
+        clearSession()
+        window.dispatchEvent(new Event('auth:expired')) // which AuthProvider listens to
     }
     if (!response.ok) throw new ApiError(response.status, `${response.status} ${response.statusText}`)
     return response.json()
 }
 
-export async function searchCompanies(name: string, page = 1, pageSize = 20): Promise<PagedResult<Company>> {
+export function searchCompanies(name: string, page = 1, pageSize = 20) {
     const params = new URLSearchParams({ name, page: String(page), pageSize: String(pageSize) })
-    const result = await apiFetch<PagedResult<CompanyDto>>(`/api/companies?${params}`)
-    return { ...result, items: result.items.map(toCompany) }
+    return apiFetch<PageResult<CompanyDto>>(`/api/companies?${params}`)
 }
 
-export async function getCompany(orgnr: string): Promise<Company> {
-    return toCompany(await apiFetch<CompanyDto>(`/api/companies/${encodeURIComponent(orgnr)}`))
+export function getCompany(orgnr: string) {
+    return apiFetch<CompanyDto>(`/api/companies/${encodeURIComponent(orgnr)}`)
+}
+
+export function getRoles(orgnr: string) {
+    return apiFetch<RoleDto[]>(`/api/companies/${encodeURIComponent(orgnr)}/roles`)
+}
+
+//=========================== IMPORT
+
+export type ImportStatus = 'Queued' | 'Running' | 'Succeeded' | 'Failed' | 'Abandoned'
+
+export type ImportRunDto = {
+    id: number
+    status: ImportStatus
+    queuedAt: string
+    startedAt: string | null
+    finishedAt: string | null
+    read: number
+    inserted: number
+    updated: number
+    unchanged: number
+    rejected: number
+    rolesSaved: number
+    error: string | null
+    traceId: string | null // the trace id of the request that started it, the same in every log line
+}
+
+export function listImports() {
+    return apiFetch<ImportRunDto[]>('/api/imports')
+}
+
+export function startImport() {
+    return apiFetch<ImportRunDto>('/api/imports', { method: 'POST' })
 }

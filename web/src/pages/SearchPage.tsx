@@ -1,17 +1,16 @@
 import { useEffect, useState, type SubmitEvent } from 'react'
-import { Link, useSearchParams } from 'react-router'
-import { ApiError, searchCompanies, type Company, type PagedResult } from '../api'
+import { ApiError, searchCompanies, type CompanyDto, type PageResult } from '../api'
 import Paginator from '../components/Paginator'
+import { Link, useSearchParams } from 'react-router'
 import { TW } from '../tw'
 
 export default function SearchPage() {
-    // The search lives in the URL (?name=bil&page=2): a link or a refresh shows the same results.
     const [searchParams, setSearchParams] = useSearchParams()
     const query = searchParams.get('name') ?? ''
-    const page = Number(searchParams.get('page')) || 1 // missing, "abc" or 0 → 1
+    const page = Number(searchParams.get('page')) || 1 // was useState; missing, "abc" or 0 → 1
 
     const [name, setName] = useState(query) // what's in the input
-    const [result, setResult] = useState<PagedResult<Company> | null>(null)
+    const [result, setResult] = useState<PageResult<CompanyDto> | null>(null)
     const [error, setError] = useState<string | null>(null)
     const [loading, setLoading] = useState(true) // true: the first search starts right away
 
@@ -48,13 +47,12 @@ export default function SearchPage() {
 
     function handlePageChange(newPage: number) {
         setLoading(true)
-        const params = new URLSearchParams(searchParams) // a copy, so the name stays
+        const params = new URLSearchParams(searchParams) // a copy, so name stays
         params.set('page', String(newPage))
         setSearchParams(params)
     }
 
-    // Narrow screens show orgnr and name; from "sm" up, the form and the place too.
-    const row = 'grid grid-cols-[7rem_1fr] items-baseline gap-4 px-4 py-2 sm:grid-cols-[8rem_1fr_4rem_9rem]'
+    const row = 'grid grid-cols-[8rem_1fr_4rem_7rem] gap-4 px-4 py-2'
 
     return (
         <>
@@ -63,7 +61,7 @@ export default function SearchPage() {
                     type="text"
                     value={name}
                     onChange={(e) => setName(e.target.value)}
-                    placeholder="Company name, e.g. bil"
+                    placeholder="Company name"
                     className={`flex-1 ${TW.input}`}
                 />
                 <button type="submit" className={TW.btn.primary}>
@@ -84,20 +82,20 @@ export default function SearchPage() {
                         <div className={`${row} bg-gray-700 font-semibold text-gray-400`}>
                             <span>Orgnr</span>
                             <span>Name</span>
-                            <span className="hidden sm:block">Form</span>
-                            <span className="hidden sm:block">Place</span>
+                            <span>Form</span>
+                            <span>Registered</span>
                         </div>
                         {result.items.map((c) => (
                             <Link
-                                to={`/companies/${c.organisationNumber}`}
-                                state={{ backUrl: `/companies?${searchParams}` }}
-                                key={c.organisationNumber}
-                                className={`${row} border-t border-gray-800 text-gray-400 hover:bg-gray-800`}
+                                to={`/companies/${c.orgnr}`}
+                                state={{ backUrl: `/search?${searchParams}` }}
+                                key={c.orgnr}
+                                className={`${row} border-t border-gray-800 hover:bg-gray-800 text-gray-400`}
                             >
-                                <span className="font-mono text-sm">{c.organisationNumber}</span>
-                                <span className="text-gray-200">{c.name}</span>
-                                <span className="hidden sm:block">{c.organisationFormCode}</span>
-                                <span className="hidden sm:block">{c.address.postalPlace ?? '–'}</span>
+                                <span className="font-mono text-sm">{c.orgnr}</span>
+                                <span>{c.name}</span>
+                                <span>{c.orgForm}</span>
+                                <span>{c.registrationDate ?? '–'}</span>
                             </Link>
                         ))}
                     </div>

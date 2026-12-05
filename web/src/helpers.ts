@@ -1,4 +1,4 @@
-import { ApiError, type Address } from './api'
+import { ApiError } from './api'
 
 export function errorMessage(e: unknown, orgnr: string): string {
     if (!(e instanceof ApiError)) return 'Could not reach the server'
@@ -7,8 +7,22 @@ export function errorMessage(e: unknown, orgnr: string): string {
     return `Loading failed (${e.status})`
 }
 
-// "Storgata 1, 3110 Tønsberg": the parts that exist, in order.
-export function formatAddress(a: Address): string {
-    const place = [a.postalCode, a.postalPlace].filter(Boolean).join(' ')
-    return [a.street, place].filter(Boolean).join(', ') || '–'
+// Brreg's role codes in words. An unknown code is shown as it is.
+const roleNames: Record<string, string> = {
+    DAGL: 'CEO',
+    LEDE: 'Chair of the board',
+    NEST: 'Deputy chair',
+    MEDL: 'Board member',
+    VARA: 'Deputy board member',
+    REVI: 'Auditor',
+    REGN: 'Accountant',
+    KONT: 'Contact person',
+    DTPR: 'Partner',
+    DTSO: 'Partner',
+    INNH: 'Owner',
+    FFØR: 'Business manager',
+}
+
+export function roleName(code: string): string {
+    return roleNames[code] ?? code
 }
