@@ -1,5 +1,6 @@
 using Microsoft.AspNetCore.Http.HttpResults;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.Caching.Memory;
 using Practice3.Api.Auth;
 using Practice3.Api.Contracts;
 using Practice3.Api.Data;
@@ -48,7 +49,7 @@ public static class CompanyEndpoints
     }
 
     private static async Task<Results<Ok<CompanyDto>, NotFound, ProblemHttpResult>> GetByOrgnr(
-        string orgnr, AppDbContext db, CancellationToken ct)
+        string orgnr, AppDbContext db, IMemoryCache cache, CancellationToken ct)
     {
         if (!Orgnr.IsValid(orgnr))
         {
@@ -58,11 +59,21 @@ public static class CompanyEndpoints
                 detail: "An organisation number is nine digits with a valid MOD11 check digit.");
         }
 
-        var company = await db.Companies
-            .AsNoTracking()
-            .Where(c => c.Orgnr == orgnr)
-            .Select(c => new CompanyDto(c.Orgnr, c.Name, c.OrgForm, c.RegistrationDate))
-            .FirstOrDefaultAsync(ct);
+        // Cache-aside: look in memory first. On a miss, read the database and keep the company for
+        // 2 hours, so the next requests for it don't touch the database at all.
+        var key = $"company:{orgnr}";
+        if (!cache.TryGetValue(key, out CompanyDto? company))
+        {
+            company = await db.Companies
+                .AsNoTracking()
+                .Where(c => c.Orgnr == orgnr)
+                .Select(c => new CompanyDto(c.Orgnr, c.Name, c.OrgForm, c.RegistrationDate))
+                .FirstOrDefaultAsync(ct);
+
+            // "Not found" isn't cached: the next import may add the company.
+            if (company is not null)
+                cache.Set(key, company, TimeSpan.FromHours(2));
+        }
 
         return company is null ? TypedResults.NotFound() : TypedResults.Ok(company);
     }

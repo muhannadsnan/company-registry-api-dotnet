@@ -36,7 +36,7 @@ topics practice3 didn't have yet, all common interview questions.
 | 13 | SQL Server as a second EF provider: **skipped**. Interview line: "EF Core has a provider per database; I used Postgres. For SQL Server I'd swap the package and `UseNpgsql` for `UseSqlServer`, and generate new migrations, because they're written for one database." | ⏭️ |
 | 14 | Quality gates (git hooks with husky, CI as a required check): **skipped**. The main project's CI already builds and tests every push. Interview line: "CI builds and tests every push; as a required check, a red build can't be merged." | ⏭️ |
 | 15 | **Global error handler**: an unexpected exception becomes a ProblemDetails 500 with the trace id, and no internals |✅ |
-| 16 | **Caching**: a company read from memory instead of the database, and when the cache must be cleared | ⏳ |
+| 16 | **Caching**: a company read from memory instead of the database for 2 hours; "not found" isn't cached | ✅ |
 | 17 | **Optimistic concurrency**: two people save the same row; the second gets a 409 instead of overwriting | ⏳ |
 
 ---
@@ -1547,3 +1547,76 @@ var app = factory.WithWebHostBuilder(builder =>
 - `app.UseHttpLogging();` ended up twice (once more below the new line), so every request would have been
   logged twice. Removed.
 - The temporary `boom` line was still in `Login` (check list step 3). Removed.
+
+## Step 16: caching a company in memory
+
+**Spotlight: cache-aside with `IMemoryCache`.** A company changes at most once a day (at the import), but
+every page view reads it from the database again. **Cache-aside:** look in the cache first; on a miss,
+read the database and put the result in the cache with an expiry. `IMemoryCache` is a key-value store
+inside the app's own process: no disk, no network, no serialisation; the object is simply kept. PHP had
+to use a disk, APCu or Redis, because each PHP request starts from nothing. An ASP.NET Core app is one
+long-running process serving every request, so its own memory survives between requests. Interview line:
+"I cache a company by key for 2 hours with cache-aside in `IMemoryCache`. A miss reads the database and
+fills the cache; 'not found' isn't cached. In-memory is per instance and lost on a restart. With several
+instances I'd use Redis behind `IDistributedCache`, or `HybridCache`, which does both."
+
+`Program.cs`, below `AddValidation()`:
+```csharp
+builder.Services.AddMemoryCache(); // IMemoryCache: a key-value store in this app's memory
+```
+
+`CompanyEndpoints.cs`, `GetByOrgnr` gets `IMemoryCache cache` from DI and, after the orgnr validation:
+```csharp
+// Cache-aside: look in memory first. On a miss, read the database and keep the company for
+// 2 hours, so the next requests for it don't touch the database at all.
+var key = $"company:{orgnr}";
+if (!cache.TryGetValue(key, out CompanyDto? company))
+{
+    company = await db.Companies
+        .AsNoTracking()
+        .Where(c => c.Orgnr == orgnr)
+        .Select(c => new CompanyDto(c.Orgnr, c.Name, c.OrgForm, c.RegistrationDate))
+        .FirstOrDefaultAsync(ct);
+
+    // "Not found" isn't cached: the next import may add the company.
+    if (company is not null)
+        cache.Set(key, company, TimeSpan.FromHours(2));
+}
+
+return company is null ? TypedResults.NotFound() : TypedResults.Ok(company);
+```
+
+The test (`CompanyApiTests.cs`) proves the second read comes from memory: it renames the row straight in
+the database between two reads, and both reads still return the old name.
+```csharp
+await db.Companies.Where(c => c.Orgnr == "987654309")
+    .ExecuteUpdateAsync(s => s.SetProperty(c => c.Name, "RENAMED AS"));
+```
+
+### Why
+- **Memory, not disk:** a lookup by primary key in Postgres takes about 1 ms. A disk cache would read a
+  file and deserialise JSON, which is hardly faster. Memory is the only cache that's clearly faster here.
+- **2 hours, not 5 minutes:** the expiry follows how often the data changes. Companies change once a day
+  at the import, so 2 hours is safe. The cost of a longer expiry is **stale data** (up to 2 hours of the
+  old name after an import), not memory: a `CompanyDto` is a few hundred bytes, so all 7,166 companies are
+  a few MB. To cache longer, clear the entry when the data changes: `cache.Remove($"company:{orgnr}")`
+  in the importer. Then the expiry is only a safety net. If memory ever matters, `SizeLimit` caps the cache.
+- **"Not found" isn't cached:** a company missing now may come with the next import. A cached 404 would
+  hide it for 2 hours.
+- **A `CompanyDto`, not the entity:** the cache keeps what the endpoint returns. A tracked entity would hold
+  on to its `DbContext`, which is disposed after the request.
+- **On Render free:** the app sleeps after 15 idle minutes, and the cache goes with it. The first read after
+  waking goes to the database. That's expected with an in-memory cache.
+- **Not shared between instances:** two instances have two caches, and they can disagree for up to 2 hours.
+  This is the case for Redis (`IDistributedCache`) or `HybridCache`, one interview sentence; one instance
+  doesn't need it.
+
+### Checked
+- Scratch copy: the new test fails without the cache (the second read sees `RENAMED AS`) and passes with it.
+- Your code matched the guide. Then the expiry was changed to `TimeSpan.FromHours(2)`, at your request.
+  Build 0 errors, `dotnet format` clean, 26 tests pass.
+- Real app on a spare port (5099), local database. `810733772` twice: SQL on the first read only; the
+  second was 200 with no SQL. `974760673` twice: 404 both times, with SQL each time.
+
+### Mistakes
+- None.

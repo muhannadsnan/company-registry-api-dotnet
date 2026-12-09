@@ -19,6 +19,7 @@ var builder = WebApplication.CreateBuilder(args);
 builder.Services.AddOpenApi();
 builder.Services.AddProblemDetails(); // the standard JSON error format (RFC 9110)
 builder.Services.AddValidation(); // [Range] etc. on minimal API parameters → automatic 400
+builder.Services.AddMemoryCache(); // IMemoryCache: a key-value store in this app's memory
 
 // One log line per request: method, path, status, duration. No query string: it can hold a person's name.
 builder.Services.AddHttpLogging(options =>
