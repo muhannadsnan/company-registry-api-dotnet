@@ -1,9 +1,9 @@
 import { useEffect, useState } from 'react'
-import { getRoles, type RoleDto } from '../api'
+import { getRoles, type CompanyRoleDto } from '../api'
 import { errorMessage, roleName } from '../helpers'
 
 export default function RoleList({ orgnr }: { orgnr: string }) {
-    const [roles, setRoles] = useState<RoleDto[] | null>(null)
+    const [roles, setRoles] = useState<CompanyRoleDto[] | null>(null)
     const [error, setError] = useState<string | null>(null)
     const [loading, setLoading] = useState(true)
 

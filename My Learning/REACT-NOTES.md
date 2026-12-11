@@ -18,7 +18,7 @@ Two frontends, both typed by me with an AI tutor guiding the steps:
 | Part 4 step | What | Status |
 |---|---|---|
 | 1 | The note on the company page: admins edit it, the version goes back with the save, a 409 shows their note and keeps yours | ✅ |
-| 2 | Company search and person search, apart | ⏳ |
+| 2 | Company search and person search, apart | ✅ |
 
 | Part 3 step | What | Status |
 |---|---|---|
@@ -1233,6 +1233,44 @@ async function handleSave() {
   browser's own `<details>`/`<summary>` (no React state). The "click to show" hint hides when it's open:
   `group` on `<details>`, `group-open:hidden` on the hint (Tailwind's `open` variant). The page is 10% wider:
   `max-w-2xl` (42rem, 672px) → `max-w-[46.2rem]` (739px), an arbitrary value in square brackets.
+
+### Mistakes
+- None.
+
+## Step 2: People search, apart from company search
+
+**Spotlight: one pattern, used twice.** The People page (`/people`) has the same shape as the company
+search: the search lives in the URL (`?name=&page=`), one effect runs it with the `ignore` cleanup, and the
+Paginator and "Back to search" (the `backUrl` in Link state) work as before. Only the endpoint
+(`GET /api/persons`), the 2-letter rule and the cards differ. Interview line: "Each search page owns its
+URL state; a second search is the same pattern with another endpoint, not a mode switch on the first page."
+
+Files: `api.ts` (`PersonDto`, `PersonRoleDto`, `searchPersons`), `pages/PersonSearchPage.tsx` (new),
+`App.tsx` (the `/people` route inside `RequireAuth`), `Layout.tsx` (nav: Companies · People).
+
+### Why
+- **Two pages, not one page with a switch:** each has its own URL, so a link or Back lands on the right
+  search, and neither page has `if (mode === ...)` branches.
+- **The 2-letter rule is checked twice:** the API refuses shorter names (the real guard); the page checks
+  first so it can say why, without a request that would fail anyway. `loading` starts as
+  `query.length >= 2`, and the effect returns early below that, so an empty page makes no call.
+- **A company link from a person card carries `backUrl: /people?...`:** the company page doesn't need to
+  know which search you came from.
+- **Resigned roles are struck through** (`line-through`), as on the company page.
+
+### Your question: rename `PersonRoleDto` to `RoleDto`?
+`RoleDto` was already taken in `api.ts`: the roles on the company page. They are two views of the same
+Brreg role row: from the company side (who holds it: a person or a unit) and from the person side (which
+company). So the clearer fix went the other way: the company one is now `CompanyRoleDto` (in `api.ts`
+and `RoleList.tsx`), the same names as the C# contracts (`CompanyRoleDto`, `PersonRoleDto` in
+`Contracts/RoleDto.cs`). Interview line: "The frontend types mirror the API contracts by name, so a
+type is found on both sides with one search."
+
+### Checked
+- Scratch copy (scratch API and database, headless Chrome): the check list's steps passed, including
+  page 2 → company → Back to /people?name=hansen&page=2.
+- Your code matched the guide (the `App.tsx` import is two lines lower; fine). Prettier clean,
+  `npm run lint` and `npm run build` pass, also after the `CompanyRoleDto` rename.
 
 ### Mistakes
 - None.

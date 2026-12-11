@@ -24,7 +24,10 @@ export default function Layout() {
                                         Home
                                     </NavLink>
                                     <NavLink to="/search" className={navClass}>
-                                        Search
+                                        Companies
+                                    </NavLink>
+                                    <NavLink to="/people" className={navClass}>
+                                        People
                                     </NavLink>
                                     {canImport && (
                                         <NavLink to="/imports" className={navClass}>

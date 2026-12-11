@@ -8,6 +8,7 @@ import HomePage from './pages/HomePage'
 import RequireAuth from './auth/RequireAuth'
 import ImportsPage from './pages/ImportsPage'
 import ProjectPage from './pages/ProjectPage'
+import PersonSearchPage from './pages/PersonSearchPage'
 
 function App() {
     return (
@@ -19,6 +20,7 @@ function App() {
                 <Route path="/project" element={<ProjectPage />} />
                 <Route element={<RequireAuth />}>
                     <Route path="/search" element={<SearchPage />} />
+                    <Route path="/people" element={<PersonSearchPage />} />
                     <Route path="/imports" element={<ImportsPage />} />
                 </Route>
                 <Route path="*" element={<NotFoundPage />} />

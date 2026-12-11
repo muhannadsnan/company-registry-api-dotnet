@@ -25,7 +25,7 @@ export class ApiError extends Error {
 }
 
 // A role holder is a person or a unit (another company); the other fields are null.
-export type RoleDto = {
+export type CompanyRoleDto = {
     roleType: string // Brreg's code, e.g. DAGL; roleName() in helpers.ts gives the words
     resigned: boolean
     personId: number | null
@@ -63,7 +63,30 @@ export function getCompany(orgnr: string) {
 }
 
 export function getRoles(orgnr: string) {
-    return apiFetch<RoleDto[]>(`/api/companies/${encodeURIComponent(orgnr)}/roles`)
+    return apiFetch<CompanyRoleDto[]>(`/api/companies/${encodeURIComponent(orgnr)}/roles`)
+}
+
+//=========================== PERSONS
+
+// A person with the companies they hold roles in. The birth year only: the site is public.
+export type PersonDto = {
+    id: number
+    name: string
+    birthYear: number
+    roles: PersonRoleDto[]
+}
+
+export type PersonRoleDto = {
+    orgnr: string
+    companyName: string
+    roleType: string // Brreg's code, e.g. DAGL; roleName() in helpers.ts gives the words
+    resigned: boolean
+}
+
+// The API needs at least 2 letters, so a search can't list every person.
+export function searchPersons(name: string, page = 1, pageSize = 20) {
+    const params = new URLSearchParams({ name, page: String(page), pageSize: String(pageSize) })
+    return apiFetch<PageResult<PersonDto>>(`/api/persons?${params}`)
 }
 
 //=========================== NOTE
