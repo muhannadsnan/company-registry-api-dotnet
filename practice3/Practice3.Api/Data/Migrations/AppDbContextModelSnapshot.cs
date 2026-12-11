@@ -51,6 +51,12 @@ namespace Practice3.Api.Data.Migrations
                         .HasColumnType("date")
                         .HasColumnName("registration_date");
 
+                    b.Property<uint>("Version")
+                        .IsConcurrencyToken()
+                        .ValueGeneratedOnAddOrUpdate()
+                        .HasColumnType("xid")
+                        .HasColumnName("xmin");
+
                     b.HasKey("Orgnr")
                         .HasName("pk_companies");
 

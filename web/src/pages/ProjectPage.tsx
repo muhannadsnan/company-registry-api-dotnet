@@ -2,13 +2,25 @@ import { TW } from '../tw'
 
 const REPO = 'https://github.com/muhannadsnan/company-registry-api-dotnet'
 
-type Endpoint = { method: 'GET' | 'POST'; path: string; what: string; access: string }
+type Endpoint = { method: 'GET' | 'POST' | 'PUT'; path: string; what: string; access: string }
 
 const endpoints: Endpoint[] = [
     { method: 'POST', path: '/api/auth/login', what: 'Log in and get a token', access: 'anyone' },
     { method: 'GET', path: '/api/companies?name=', what: 'Search companies, page by page', access: 'reader' },
     { method: 'GET', path: '/api/companies/{orgnr}', what: 'One company', access: 'anyone' },
     { method: 'GET', path: '/api/companies/{orgnr}/roles', what: 'Its CEO, board and other roles', access: 'reader' },
+    {
+        method: 'GET',
+        path: '/api/companies/{orgnr}/note',
+        what: "An admin's note on the company, with its version",
+        access: 'reader',
+    },
+    {
+        method: 'PUT',
+        path: '/api/companies/{orgnr}/note',
+        what: 'Save the note: 409 if someone else saved first',
+        access: 'importer',
+    },
     {
         method: 'GET',
         path: '/api/persons?name=',
@@ -31,6 +43,8 @@ const principles = [
     'Configuration with the options pattern, validated at startup; secrets outside git',
     'EF Core code-first with migrations, projections and AsNoTracking for reads',
     'Rules in the database too: a unique index and a check constraint',
+    'Optimistic concurrency: a row version (xmin), so a save based on an old read gets 409 instead of overwriting',
+    'Caching with IMemoryCache (cache-aside), and keeping edited data out of the cache',
     'An upsert import, so running it twice changes nothing',
     'A background service reading a queue: a Channel in memory, or RabbitMQ',
     'A typed HttpClient with retries for the Brønnøysund API',
@@ -42,7 +56,7 @@ const principles = [
     'Health checks, OpenAPI docs, Docker, and CI/CD with GitHub Actions',
 ]
 
-const methodColor = { GET: 'text-emerald-400', POST: 'text-amber-400' }
+const methodColor = { GET: 'text-emerald-400', POST: 'text-amber-400', PUT: 'text-sky-400' }
 
 export default function ProjectPage() {
     return (

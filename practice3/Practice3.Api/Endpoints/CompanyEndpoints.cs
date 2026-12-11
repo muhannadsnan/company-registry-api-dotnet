@@ -23,7 +23,8 @@ public static class CompanyEndpoints
         group.MapGet("/{orgnr}/note", GetNote);
         group.MapPut("/{orgnr}/note", UpdateNote)
             .RequireAuthorization(Scopes.Import) // admin only: in this app, the import scope is the admin's
-            .ProducesValidationProblem();
+            .ProducesValidationProblem()
+            .ProducesProblem(StatusCodes.Status409Conflict);
     }
 
     private static async Task<Ok<PageResult<CompanyDto>>> Search(
@@ -122,7 +123,7 @@ public static class CompanyEndpoints
         var note = await db.Companies
             .AsNoTracking()
             .Where(c => c.Orgnr == orgnr)
-            .Select(c => new CompanyNoteDto(c.Note))
+            .Select(c => new CompanyNoteDto(c.Note, c.Version))
             .FirstOrDefaultAsync(ct);
 
         return note is null ? TypedResults.NotFound() : TypedResults.Ok(note);
@@ -136,9 +137,15 @@ public static class CompanyEndpoints
         if (company is null)
             return TypedResults.NotFound();
 
+        // Compare with the version the client read, not the one just loaded. If someone saved in between,
+        // the row's xmin has moved on: the UPDATE changes 0 rows and EF throws DbUpdateConcurrencyException,
+        // which ConcurrencyExceptionHandler turns into a 409.
+        db.Entry(company).Property(c => c.Version).OriginalValue = request.Version;
+
         company.Note = string.IsNullOrWhiteSpace(request.Note) ? null : request.Note.Trim();
         await db.SaveChangesAsync(ct);
 
-        return TypedResults.Ok(new CompanyNoteDto(company.Note));
+        // EF reads the new xmin back after the UPDATE: the client can save again with it.
+        return TypedResults.Ok(new CompanyNoteDto(company.Note, company.Version));
     }
 }

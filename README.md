@@ -31,6 +31,9 @@ The first version, which AI agents mostly wrote on their own, and my earlier reb
 - The import is an upsert: new companies are added and changed ones updated, so running it twice changes nothing.
 - Search companies by name, look one up by organisation number (MOD11-checked), list its roles, and search
   people with the companies they hold roles in. People show their birth year only.
+- A company is cached in memory for 2 hours, so repeated reads skip the database.
+- Admins can keep a note on a company. A save based on an old read gets 409 instead of overwriting someone
+  else's (optimistic concurrency with Postgres's row version, `xmin`).
 - JWT login with two scopes: `companies.read` and `companies.import`. Every endpoint needs a login unless
   it says otherwise.
 - One trace id per request, in every log line and in the response, carried into the background import.
@@ -44,6 +47,8 @@ The first version, which AI agents mostly wrote on their own, and my earlier reb
 | GET | `/api/companies?name=&orgForm=&page=&pageSize=` | Search companies | Reader |
 | GET | `/api/companies/{orgnr}` | One company | Anyone |
 | GET | `/api/companies/{orgnr}/roles` | Its roles | Reader |
+| GET | `/api/companies/{orgnr}/note` | Its note and the note's version | Reader |
+| PUT | `/api/companies/{orgnr}/note` | Save the note (409 if someone saved first) | Importer |
 | GET | `/api/persons?name=` | People and their roles | Reader |
 | POST | `/api/imports` | Start an import (202, or 409 if one is running) | Importer |
 | GET | `/api/imports`, `/api/imports/{id}` | Import runs and their results | Importer |
@@ -101,6 +106,7 @@ practice3/Practice3.Api/
   Import/             the importers, the in-memory queue and worker; RabbitMq/ for the RabbitMQ version
   Brreg/              the typed HttpClient for Brønnøysundregistrene
   Auth/               JWT options, the token service, scopes
+  Errors/             the 409 for a concurrency conflict (an IExceptionHandler)
 practice3/Practice3.Tests/   unit and integration tests
 web/                  React + TypeScript frontend
 practices/            earlier versions, kept for reference

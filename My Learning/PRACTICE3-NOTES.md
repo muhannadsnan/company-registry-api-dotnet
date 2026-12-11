@@ -8,7 +8,7 @@ said the interview way), the code and a check list. The concepts are in [DOTNET-
 
 **Finished on 2026-12-02, after step 11.** Steps 12–14 were skipped: more than a mid-level intro needs. Each
 skipped row says what to answer in an interview instead. Then an **extra round** (15–17) on mid-level
-topics practice3 didn't have yet, all common interview questions.
+topics practice3 didn't have yet, all common interview questions: **finished on 2026-12-11**.
 
 | Step | What | Status |
 |---|---|---|
@@ -38,7 +38,7 @@ topics practice3 didn't have yet, all common interview questions.
 | 15 | **Global error handler**: an unexpected exception becomes a ProblemDetails 500 with the trace id, and no internals |✅ |
 | 16 | **Caching**: a company read from memory instead of the database for 2 hours; "not found" isn't cached | ✅ |
 | 17a | **Optimistic concurrency, the problem**: an admin note on a company (`GET`/`PUT …/note`); without a version, the last save wins silently | ✅ |
-| 17b | **Optimistic concurrency, the fix**: the row's version (`xmin`) in the UPDATE's WHERE; a save based on an old read gets a 409 from an `IExceptionHandler` | ⏳ |
+| 17b | **Optimistic concurrency, the fix**: the row's version (`xmin`) in the UPDATE's WHERE; a save based on an old read gets a 409 from an `IExceptionHandler` | ✅ |
 
 ---
 
@@ -1696,3 +1696,115 @@ and the reader reads the admin's note.
 - `CompanyNoteDto.cs` had no `namespace Practice3.Api.Contracts;`. It still compiled, because a type in the
   global namespace is visible everywhere, but the records sat outside the project's namespaces. Added.
 - Blank lines: one missing above the note's comment in `Company.cs`, one too many above `GetNote`. Fixed.
+
+## Step 17b: the version, and a 409 instead of a lost update
+
+**Spotlight: a row version in the WHERE.** Every Postgres row has a hidden system column `xmin`: the id of
+the transaction that last wrote it, so every UPDATE changes it. Npgsql maps a `uint` marked
+`IsRowVersion()` to it, with no new column (SQL Server: `rowversion`). EF then writes
+`UPDATE companies SET note = @p0 WHERE orgnr = @p1 AND xmin = @p2 RETURNING xmin`: 0 rows changed →
+`DbUpdateConcurrencyException`. The client gets the version with the note and sends it back with the save.
+One `IExceptionHandler` turns the exception into a ProblemDetails 409 for every endpoint. Interview line:
+"I map xmin as a row version. The client gets the version with the data and sends it back with the save; I
+set it as the original value, so EF puts it in the WHERE. If no row matches, EF throws
+`DbUpdateConcurrencyException`, and an `IExceptionHandler` turns it into a 409. The HTTP-standard variant is
+an ETag with If-Match and a 412."
+
+`Data/Company.cs` gets `public uint Version { get; set; }`, and `CompanyConfiguration`:
+```csharp
+company.Property(c => c.Version).IsRowVersion(); // xmin: a system column, so no column is added
+```
+The migration says `AddColumn … "xmin" … rowVersion: true`, but its SQL has no `ALTER TABLE`, only the
+`__EFMigrationsHistory` insert (`dotnet ef migrations script CompanyNote CompanyVersion` shows it).
+
+The save in `UpdateNote`, the one line that matters:
+```csharp
+// Compare with the version the client read, not the one just loaded.
+db.Entry(company).Property(c => c.Version).OriginalValue = request.Version;
+
+company.Note = string.IsNullOrWhiteSpace(request.Note) ? null : request.Note.Trim();
+await db.SaveChangesAsync(ct);
+
+// EF reads the new xmin back after the UPDATE: the client can save again with it.
+return TypedResults.Ok(new CompanyNoteDto(company.Note, company.Version));
+```
+
+`Errors/ConcurrencyExceptionHandler.cs`, registered with
+`builder.Services.AddExceptionHandler<ConcurrencyExceptionHandler>();`:
+```csharp
+public class ConcurrencyExceptionHandler(IProblemDetailsService problemDetails) : IExceptionHandler
+{
+    public async ValueTask<bool> TryHandleAsync(HttpContext context, Exception exception, CancellationToken ct)
+    {
+        if (exception is not DbUpdateConcurrencyException)
+            return false;   // not mine: the next handler, and in the end the 500 from step 15
+
+        context.Response.StatusCode = StatusCodes.Status409Conflict;
+        return await problemDetails.TryWriteAsync(new ProblemDetailsContext
+        {
+            HttpContext = context,
+            ProblemDetails =
+            {
+                Status = StatusCodes.Status409Conflict,
+                Title = "Someone else saved this first",
+                Detail = "Read it again to get the current version, then save again.",
+            },
+        });
+    }
+}
+```
+
+The test `A_save_based_on_an_old_read_is_409_and_changes_nothing`: one read, two saves with the same
+version. The first is 200 with a new version, the second 409 `application/problem+json`, and the note is
+still the first one.
+
+### Why
+- **`OriginalValue = request.Version` is the key line.** Without it, EF compares with the version it just
+  loaded, which is always current: nothing would ever conflict. Tested: without the line the second save
+  is 200 and overwrites.
+- **What the version protects (your question):** the token is on the `Company` entity, so **every** EF
+  UPDATE of a company row checks it, not only the note's. But a check is only as old as the version it
+  compares with. Only the note endpoint takes the version from the client, because the note is the only
+  thing a person edits; the importer compares with the version it loaded itself, milliseconds earlier. So:
+  - A note saved in that short window while the importer saves the same company makes the importer's save
+    throw, and the run ends `Failed`. Rare, and the safe direction: nothing is overwritten; run it again.
+    (This needed a fix, see "Checked": after a failed save the `DbContext` still tracked the failed
+    changes, so recording `Failed` failed too, and the run stayed `Running`.)
+  - `xmin` is per row: an import that renames a company also moves its version. An admin who read the note
+    before that import gets a 409 even though the note didn't change. The row did, so re-reading is right.
+  - `ExecuteUpdate`/`ExecuteDelete` (and raw SQL) skip the check: they don't go through change tracking.
+  - Roles, persons and import runs have no token. A new editable field would use the same pattern: the
+    version goes out with the data and comes back with the save.
+- **The version in the body, not a header:** simple to read and to test. The HTTP way is an `ETag` header
+  on the GET and `If-Match` on the PUT, with 412 Precondition Failed: one interview sentence.
+- **No version sent = 0:** that never matches a real `xmin`, so a save without reading first is a 409.
+- **`IExceptionHandler`, not a try/catch in the endpoint:** one class maps the exception for every endpoint
+  that saves. It's the step 15 pipeline: `UseExceptionHandler()` asks each registered handler in order;
+  `false` passes the exception on, ending in the 500.
+- **No error in the log for a 409:** in .NET 10 the exception middleware doesn't log an exception that a
+  handler has handled. A conflict is expected, not a bug.
+- **Not in the cached company GET:** a cached version would be up to 2 hours old, and every save based on
+  it would be a 409 until the cache expired.
+
+### Checked
+- Scratch copy (with a copy of the local database): `GET` gave a version; a save with it was 200 with a new
+  version; a second save with the same old version was a 409 ProblemDetails with a `traceId`; the note
+  stayed the first one. The SQL had `AND xmin = @p2` and `RETURNING xmin`. No `fail:` line in the log. 28
+  tests pass, including the import tests. Without the `OriginalValue` line, the new test fails (200, not 409).
+- Your code matched the guide (only final newlines added). Migration applied; your database shows
+  `Call on Monday` on 810733772, so A's save survived B's 409. Build 0 errors, `dotnet format` clean, no
+  pending model changes, no vulnerable packages, 28 tests pass.
+- **A bug found while checking the importer's side, fixed:** after a failed `SaveChanges`, the `DbContext`
+  still tracks the changes that failed. `ImportRunProcessor` then saved the run's `Failed` status with the
+  same context, so EF tried the failed changes again, threw again, and the run stayed `Running`, which
+  makes every later `POST /api/imports` a 409. It was possible before (any database error in the import);
+  17b added a new way to hit it. Fix: `db.ChangeTracker.Clear();` before attaching the run again. The test
+  `A_failed_save_ends_the_run_as_Failed_not_stuck_in_Running` fakes a Brreg company with a 501-character
+  name (the column holds 500): red before the fix (the second save threw), green after. 29 tests pass.
+  Interview line: "After a failed SaveChanges, the DbContext still holds the failed changes; clear the
+  change tracker, or use a new context, before saving anything else."
+- README, the frontend's Docs page and the walk-through now list the note endpoints, caching and optimistic
+  concurrency. `npm run lint` and `npm run build` pass.
+
+### Mistakes
+- None.

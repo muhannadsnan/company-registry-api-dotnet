@@ -10,6 +10,7 @@ using Practice3.Api.Auth;
 using Practice3.Api.Brreg;
 using Practice3.Api.Data;
 using Practice3.Api.Endpoints;
+using Practice3.Api.Errors;
 using Practice3.Api.Import;
 using Practice3.Api.Import.RabbitMq;
 using Scalar.AspNetCore;
@@ -18,6 +19,7 @@ var builder = WebApplication.CreateBuilder(args);
 
 builder.Services.AddOpenApi();
 builder.Services.AddProblemDetails(); // the standard JSON error format (RFC 9110)
+builder.Services.AddExceptionHandler<ConcurrencyExceptionHandler>(); // DbUpdateConcurrencyException → 409
 builder.Services.AddValidation(); // [Range] etc. on minimal API parameters → automatic 400
 builder.Services.AddMemoryCache(); // IMemoryCache: a key-value store in this app's memory
 
