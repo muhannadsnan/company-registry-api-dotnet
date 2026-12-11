@@ -44,8 +44,10 @@ public class ImportRunProcessor(
             error = ex.Message;
         }
 
-        // The importer clears the change tracker after every page, which also forgot `run`.
-        // Attach it again, so EF tracks the changes below.
+        // The importer clears the change tracker after every page, which also forgot `run`. After a failed save
+        // it still holds that page's changes, and the save below would try them again and fail too, leaving the
+        // run Running (which blocks every later import). So clear it, then attach the run again.
+        db.ChangeTracker.Clear();
         db.ImportRuns.Attach(run);
 
         run.Status = error is null ? ImportStatus.Succeeded : ImportStatus.Failed;

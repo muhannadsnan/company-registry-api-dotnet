@@ -1,8 +1,11 @@
 using System.Net;
 using System.Net.Http.Json;
+using System.Text;
+using Microsoft.AspNetCore.TestHost;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.DependencyInjection;
 using Practice3.Api.Auth;
+using Practice3.Api.Brreg;
 using Practice3.Api.Contracts;
 using Practice3.Api.Data;
 using Practice3.Api.Import;
@@ -75,5 +78,45 @@ public class ImportTests(ApiFactory factory)
         Assert.Equal(1, run.Rejected);
         Assert.Equal(3, run.RolesSaved); // DAGL + REVI at FJORD, LEDE at KYST; the BOBE without a holder is skipped
         Assert.NotNull(run.TraceId);
+    }
+
+    [Fact]
+    public async Task A_failed_save_ends_the_run_as_Failed_not_stuck_in_Running()
+    {
+        // The same API with a Brreg whose company name is too long for its column (500): the importer's save
+        // fails, as it would on a concurrency conflict. A run left Running would block every later import (409).
+        var app = factory.WithWebHostBuilder(builder => builder.ConfigureTestServices(services =>
+            services.AddHttpClient<BrregClient>().ConfigurePrimaryHttpMessageHandler(() => new TooLongNameBrreg())));
+
+        using var scope = app.Services.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<AppDbContext>();
+        var run = new ImportRun { Status = ImportStatus.Queued, QueuedAt = DateTimeOffset.UtcNow };
+        db.ImportRuns.Add(run);
+        await db.SaveChangesAsync();
+
+        var processor = scope.ServiceProvider.GetRequiredService<ImportRunProcessor>();
+        await processor.ProcessAsync(run.Id, CancellationToken.None);
+
+        var saved = await db.ImportRuns.AsNoTracking().SingleAsync(r => r.Id == run.Id);
+        Assert.Equal(ImportStatus.Failed, saved.Status);
+        Assert.NotNull(saved.Error);
+    }
+
+    // One company with a 501-character name.
+    private class TooLongNameBrreg : HttpMessageHandler
+    {
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken ct)
+        {
+            var json = $$"""
+                { "_embedded": { "enheter": [
+                    { "organisasjonsnummer": "912345629", "navn": "{{new string('A', 501)}}",
+                      "organisasjonsform": { "kode": "AS" } } ] },
+                  "page": { "size": 500, "totalElements": 1, "totalPages": 1, "number": 0 } }
+                """;
+            return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
+            {
+                Content = new StringContent(json, Encoding.UTF8, "application/json"),
+            });
+        }
     }
 }
