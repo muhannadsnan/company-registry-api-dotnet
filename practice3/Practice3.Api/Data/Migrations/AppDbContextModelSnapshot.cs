@@ -36,6 +36,11 @@ namespace Practice3.Api.Data.Migrations
                         .HasColumnType("character varying(500)")
                         .HasColumnName("name");
 
+                    b.Property<string>("Note")
+                        .HasMaxLength(2000)
+                        .HasColumnType("character varying(2000)")
+                        .HasColumnName("note");
+
                     b.Property<string>("OrgForm")
                         .IsRequired()
                         .HasMaxLength(10)

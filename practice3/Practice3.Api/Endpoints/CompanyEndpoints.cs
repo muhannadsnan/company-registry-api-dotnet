@@ -20,6 +20,10 @@ public static class CompanyEndpoints
             .ProducesProblem(StatusCodes.Status400BadRequest);
         group.MapGet("/{orgnr}/roles", GetRoles)
             .ProducesProblem(StatusCodes.Status400BadRequest);
+        group.MapGet("/{orgnr}/note", GetNote);
+        group.MapPut("/{orgnr}/note", UpdateNote)
+            .RequireAuthorization(Scopes.Import) // admin only: in this app, the import scope is the admin's
+            .ProducesValidationProblem();
     }
 
     private static async Task<Ok<PageResult<CompanyDto>>> Search(
@@ -109,5 +113,32 @@ public static class CompanyEndpoints
             .ToListAsync(ct);
 
         return TypedResults.Ok(roles);
+    }
+
+    // Not part of the cached company above: a note must be seen as soon as it's saved.
+    private static async Task<Results<Ok<CompanyNoteDto>, NotFound>> GetNote(
+        string orgnr, AppDbContext db, CancellationToken ct)
+    {
+        var note = await db.Companies
+            .AsNoTracking()
+            .Where(c => c.Orgnr == orgnr)
+            .Select(c => new CompanyNoteDto(c.Note))
+            .FirstOrDefaultAsync(ct);
+
+        return note is null ? TypedResults.NotFound() : TypedResults.Ok(note);
+    }
+
+    private static async Task<Results<Ok<CompanyNoteDto>, NotFound>> UpdateNote(
+        string orgnr, UpdateNoteRequest request, AppDbContext db, CancellationToken ct)
+    {
+        // Tracked (no AsNoTracking): EF sees the change and writes an UPDATE of the note column only.
+        var company = await db.Companies.FirstOrDefaultAsync(c => c.Orgnr == orgnr, ct);
+        if (company is null)
+            return TypedResults.NotFound();
+
+        company.Note = string.IsNullOrWhiteSpace(request.Note) ? null : request.Note.Trim();
+        await db.SaveChangesAsync(ct);
+
+        return TypedResults.Ok(new CompanyNoteDto(company.Note));
     }
 }

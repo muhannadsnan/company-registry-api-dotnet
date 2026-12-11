@@ -37,7 +37,8 @@ topics practice3 didn't have yet, all common interview questions.
 | 14 | Quality gates (git hooks with husky, CI as a required check): **skipped**. The main project's CI already builds and tests every push. Interview line: "CI builds and tests every push; as a required check, a red build can't be merged." | ⏭️ |
 | 15 | **Global error handler**: an unexpected exception becomes a ProblemDetails 500 with the trace id, and no internals |✅ |
 | 16 | **Caching**: a company read from memory instead of the database for 2 hours; "not found" isn't cached | ✅ |
-| 17 | **Optimistic concurrency**: two people save the same row; the second gets a 409 instead of overwriting | ⏳ |
+| 17a | **Optimistic concurrency, the problem**: an admin note on a company (`GET`/`PUT …/note`); without a version, the last save wins silently | ✅ |
+| 17b | **Optimistic concurrency, the fix**: the row's version (`xmin`) in the UPDATE's WHERE; a save based on an old read gets a 409 from an `IExceptionHandler` | ⏳ |
 
 ---
 
@@ -1620,3 +1621,78 @@ await db.Companies.Where(c => c.Orgnr == "987654309")
 
 ### Mistakes
 - None.
+
+## Step 17a: an admin note, and the lost update
+
+**Spotlight: optimistic concurrency (17a shows the problem).** A **lost update**: two admins open the same
+note; A saves, then B saves on top of what B read, and A's text is gone with no error. **Pessimistic
+locking** (`SELECT … FOR UPDATE`) locks the row while someone edits it, and everyone else waits: not for
+web apps, where a page can stay open for an hour. **Optimistic:** no lock; each row has a version, the
+client sends back the version it read, and the UPDATE says `WHERE … AND version = <what you read>`. 0 rows
+changed = someone saved in between → **409 Conflict**; the client reads again and retries (17b). PHP: a
+hand-made `version` column and `UPDATE … SET version = version + 1 WHERE id = ? AND version = ?`, then
+`rowCount()`. Interview line: "Optimistic concurrency: each row has a version, rowversion in SQL Server or
+xmin in Postgres. EF adds it to the UPDATE's WHERE; if no row matches it throws
+`DbUpdateConcurrencyException`, which I turn into a 409, and the client re-reads and retries."
+
+`Data/Company.cs` gets `public string? Note { get; set; }`, with `HasMaxLength(2000)` in
+`CompanyConfiguration`, and a migration:
+```bash
+cd practice3/Practice3.Api
+dotnet ef migrations add CompanyNote && dotnet ef database update   # one AddColumn: note, varchar(2000), nullable
+```
+
+`Contracts/CompanyNoteDto.cs`:
+```csharp
+public record CompanyNoteDto(string? Note);
+
+public record UpdateNoteRequest([property: MaxLength(2000)] string? Note);
+```
+
+`Endpoints/CompanyEndpoints.cs`, two routes in `Map`:
+```csharp
+group.MapGet("/{orgnr}/note", GetNote);
+group.MapPut("/{orgnr}/note", UpdateNote)
+    .RequireAuthorization(Scopes.Import) // admin only: in this app, the import scope is the admin's
+    .ProducesValidationProblem();
+```
+and the save:
+```csharp
+// Tracked (no AsNoTracking): EF sees the change and writes an UPDATE of the note column only.
+var company = await db.Companies.FirstOrDefaultAsync(c => c.Orgnr == orgnr, ct);
+if (company is null)
+    return TypedResults.NotFound();
+
+company.Note = string.IsNullOrWhiteSpace(request.Note) ? null : request.Note.Trim();
+await db.SaveChangesAsync(ct);
+```
+
+The test (`CompanyNoteTests.cs`) logs in an admin and a reader: the reader's PUT is 403, the admin's is 200,
+and the reader reads the admin's note.
+
+### Why
+- **The first thing a person edits:** everything else in this API comes from Brreg. The import never sets
+  the note, so it survives every import.
+- **Its own endpoint, not in the cached company:** step 16 caches the company for 2 hours, so a note in it
+  could show the old text after a save. Here, a save is seen at once.
+- **PUT:** replaces the note with what you send; sending it twice gives the same result (idempotent).
+  Whitespace only = no note (`null`).
+- **Two policies:** the group requires the read scope, and the PUT adds the import scope: both must pass.
+  The import scope is the admin's here; a bigger app would give editing its own scope (`companies.write`).
+- **`[property: MaxLength(2000)]`:** `AddValidation()` (step 3) checks the body too: 2001 characters give a
+  ProblemDetails 400 before the handler runs. The database column has the same limit.
+- **EF writes only what changed:** `UPDATE companies SET note = @p0 WHERE orgnr = @p1`. No version in the
+  WHERE yet: that's the lost update. 17b adds `AND xmin = @p2`.
+
+### Checked
+- Scratch copy (with a copy of the local database): save and read back, 403 for the reader, 400 for 2001
+  characters, 404 for an unknown company; a second PUT silently replaced the first. 27 tests pass. The 17b
+  design was built and tested there too (28 tests), before this guide.
+- Your code: the migration has one `AddColumn` (`note`, `character varying(2000)`, nullable) and is applied;
+  your database shows `Invoice sent` on 810733772, so the lost update ran. Build 0 errors, `dotnet format`
+  clean, no pending model changes, 27 tests pass.
+
+### Mistakes
+- `CompanyNoteDto.cs` had no `namespace Practice3.Api.Contracts;`. It still compiled, because a type in the
+  global namespace is visible everywhere, but the records sat outside the project's namespaces. Added.
+- Blank lines: one missing above the note's comment in `Company.cs`, one too many above `GetNote`. Fixed.
