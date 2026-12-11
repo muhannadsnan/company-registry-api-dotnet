@@ -12,6 +12,13 @@ Two frontends, both typed by me with an AI tutor guiding the steps:
 - **Part 3 (from 14 Nov 2026):** `practice2/web/`, the frontend for the practice2 API (port 5020), in 13
   steps. Stack: Vite 8 · React 19.3 · TypeScript 6 · ESLint · Prettier. Its steps are **merged into the
   matching sections below**: one direct answer per topic, not a second version.
+- **Part 4 (from 11 Dec 2026):** `web/` is now Part 3's app, adapted to the practice3 API (6 Dec). Two short
+  steps add what the API gained in practice3's extra round. Notes at the end of this file.
+
+| Part 4 step | What | Status |
+|---|---|---|
+| 1 | The note on the company page: admins edit it, the version goes back with the save, a 409 shows their note and keeps yours | ✅ |
+| 2 | Company search and person search, apart | ⏳ |
 
 | Part 3 step | What | Status |
 |---|---|---|
@@ -1146,3 +1153,86 @@ export const TW = {
 | The guarded group used `<Layout />` instead of `<RequireAuth />` | Nothing was guarded and the header appeared twice; the build also failed on the unused import |
 | The old nav line was left in `Layout` | Imports showed twice and Log out showed on the login page; wrap it in `{session && …}` |
 | Imports failed with "Could not load file or assembly System.Net.Http.Json" | An apt update replaced .NET 10.0.13 with 10.0.14 while the API was running; the first lazy load looked in a folder that no longer existed. Restart processes after a runtime update |
+
+
+---
+# Part 4: `web/` on the practice3 API (December 2026)
+
+## Step 1: the note, and the 409 in the UI
+
+**Spotlight: the frontend half of optimistic concurrency.** The page keeps the version it read
+(`current.version`) and sends it back with the save. On a 409 it doesn't just show an error: it reads
+again, shows their note in an amber box and keeps your text in the box, so saving again replaces their
+note on purpose, with it in view. Interview line: "The client sends back the version it read. On a 409 the
+UI loads the latest data and lets the user decide, instead of silently losing one of the two changes."
+
+Files: `api.ts` (`CompanyNoteDto`, `getNote`, `saveNote` with `method: 'PUT'`, a JSON body and its
+`Content-Type`), `components/CompanyNote.tsx` (new), `pages/CompanyPage.tsx` (the note above the roles,
+`canEdit={session.scopes.includes('companies.import')}`).
+
+The code worth remembering, the save:
+```tsx
+async function handleSave() {
+    if (!current) return
+    setSaving(true)
+    setMessage(null)
+    try {
+        // The version we read goes back with the save. If someone saved since, the API answers 409.
+        const saved = await saveNote(orgnr, text, current.version)
+        setCurrent(saved)
+        setText(saved.note ?? '')
+        setTheirs(null)
+        setMessage('Saved')
+    } catch (e) {
+        if (e instanceof ApiError && e.status === 409) {
+            // Read again: their note and its new version. The text box keeps what you typed.
+            const latest = await getNote(orgnr).catch(() => null)
+            if (latest) {
+                setCurrent(latest)
+                setTheirs(latest.note ?? '')
+            } else {
+                setMessage('Someone else saved first. Reload the page to see their note.')
+            }
+        } else {
+            setMessage('Saving failed')
+        }
+    } finally {
+        setSaving(false)
+    }
+}
+```
+
+### Why
+- **Two states for one note:** `current` is what the API last said (note + version); `text` is what's in
+  the box. They differ while you type, and after a 409 (theirs vs yours). C#: the entity you loaded vs
+  the form model.
+- **After a 409, `current` takes their version:** so the next save is based on what you've now seen, and
+  goes through. Saving again is a choice, not an accident.
+- **Save is disabled while nothing changed:** `text === (current.note ?? '')`, computed on each render,
+  not stored. Like a C# computed property: state you'd have to keep in sync is state that goes stale.
+- **`async`/`await` with `try`/`catch`/`finally`** reads like C#. `finally` turns `saving` off on every
+  path. `ApiError` (from `apiFetch`) carries the status, so a 409 is told apart from other failures.
+- **`await getNote(orgnr).catch(() => null)`:** an `await` inside `catch` that throws would escape the
+  handler as an unhandled rejection; turning a failure into `null` keeps it one `if`.
+- **Readers get plain text, no box:** the same component with `canEdit=false`. The API is the real guard
+  (the PUT needs the import scope); hiding the box is only for a clean screen.
+- **`whitespace-pre-wrap`:** keeps the line breaks typed into the textarea when the note is shown as text.
+
+### Checked
+- Scratch copy (scratch API and database, headless Chrome, two admin pages and a reader): Save grey when
+  unchanged; page A saved; page B got the amber box with A's note and kept its own text; B's second save
+  went through and the box disappeared; the reader saw the note as text, no textarea. Lint and `tsc` pass.
+- Your code matched the guide (the import is two lines lower; fine). Prettier clean, `npm run lint` and
+  `npm run build` pass. Your database shows `invoice sent` on 810733772, so tab 2's second save went through.
+- At your request, the Docs page (`/project`) got a numbered **Frontend principles used** list (9 items)
+  below the .NET one, each checked against the code. The .NET list already had 15–17 (exception handler,
+  caching, optimistic concurrency).
+- Also at your request, for easier reading: the keywords in both principle lists are bold (written as
+  `**keyword**` in the strings; a small `Emphasis` component splits on `**` and wraps every second part in
+  `<strong>`), a few key phrases in the intro are bold, and **Endpoints** is folded by default with the
+  browser's own `<details>`/`<summary>` (no React state). The "click to show" hint hides when it's open:
+  `group` on `<details>`, `group-open:hidden` on the hint (Tailwind's `open` variant). The page is 10% wider:
+  `max-w-2xl` (42rem, 672px) → `max-w-[46.2rem]` (739px), an arbitrary value in square brackets.
+
+### Mistakes
+- None.

@@ -5,6 +5,7 @@ import { errorMessage } from '../helpers'
 import RoleList from '../components/RoleList'
 import { useAuth } from '../auth/AuthContext'
 import { TW } from '../tw'
+import CompanyNote from '../components/CompanyNote'
 
 export default function CompanyPage() {
     const { session } = useAuth()
@@ -57,7 +58,10 @@ export default function CompanyPage() {
                     </dl>
 
                     {session ? (
-                        <RoleList orgnr={company.orgnr} />
+                        <>
+                            <CompanyNote orgnr={company.orgnr} canEdit={session.scopes.includes('companies.import')} />
+                            <RoleList orgnr={company.orgnr} />
+                        </>
                     ) : (
                         <Link
                             to="/login"

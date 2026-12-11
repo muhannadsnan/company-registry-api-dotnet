@@ -66,6 +66,25 @@ export function getRoles(orgnr: string) {
     return apiFetch<RoleDto[]>(`/api/companies/${encodeURIComponent(orgnr)}/roles`)
 }
 
+//=========================== NOTE
+
+export type CompanyNoteDto = {
+    note: string | null
+    version: number // the row's version: it goes back with the save, so a save based on an old read gets 409
+}
+
+export function getNote(orgnr: string) {
+    return apiFetch<CompanyNoteDto>(`/api/companies/${encodeURIComponent(orgnr)}/note`)
+}
+
+export function saveNote(orgnr: string, note: string, version: number) {
+    return apiFetch<CompanyNoteDto>(`/api/companies/${encodeURIComponent(orgnr)}/note`, {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ note, version }),
+    })
+}
+
 //=========================== IMPORT
 
 export type ImportStatus = 'Queued' | 'Running' | 'Succeeded' | 'Failed' | 'Abandoned'
